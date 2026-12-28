@@ -12,13 +12,9 @@ interface PipelineCloudViewProps {
 
 const ARTIFACT_TABS = [
   { id: 'daily_video', label: 'daily_video.yml' },
-  { id: 'workflow', label: 'daily-youtube-automation.yml' },
-  { id: 'modal_render', label: 'render.py' },
+  { id: 'auto_youtube', label: 'auto_youtube.py' },
   { id: 'open_media_fetcher', label: 'open_media_fetcher.py' },
-  { id: 'shorts_modal', label: 'shorts_modal.py' },
-  { id: 'shorts_best_modal', label: 'shorts_best_modal.py' },
   { id: 'voiceover_guard', label: 'voiceover_guard.py' },
-  { id: 'render_colab', label: 'render_colab.ipynb' },
   { id: 'config', label: 'channel_config.json' },
   { id: 'vercel_json', label: 'vercel.json' },
 ] as const;

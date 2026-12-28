@@ -28,23 +28,23 @@ const STAGES = [
     title: 'FFmpeg Assembly (zoompan, xfade, BGM & Chapters)',
     detail:
       'Applies alternating zoom_in / zoom_out camera motion, stitches scenes with xfade + acrossfade transitions (fade, dissolve, wipeleft, smoothup), mixes low-volume background music, and outputs clickable YouTube chapter timestamps.',
-    file: 'pipeline/render_video.py',
+    file: 'pipelines/auto_youtube.py',
   },
   {
     number: '05',
-    title: 'Private Upload & Daily Cloud Cron',
+    title: 'Private Upload & Daily GitHub Actions Cron',
     detail:
-      'Uploads finished MP4s via YouTube Data API v3 resumable insert with privacyStatus strictly set to "private". GitHub Actions executes 1 to 3 daily renders automatically using config/channel_config.json.',
-    file: '.github/workflows/daily-youtube-automation.yml',
+      'Runs directly on GitHub Actions (no Modal required) using FFmpeg, Edge-TTS/gTTS voiceover verification, NASA/Wikimedia/Pixabay videos-first media, and private YouTube Data API v3 upload.',
+    file: '.github/workflows/daily_video.yml',
   },
 ];
 
 const SECRETS = [
-  { name: 'GEMINI_API_KEY', purpose: 'Generates 5-chapter documentary scripts with gemini-2.5-flash.' },
-  { name: 'PEXELS_API_KEY', purpose: 'Searches and downloads 16:9 HD landscape stock video clips.' },
-  { name: 'YOUTUBE_CLIENT_ID', purpose: 'Google Cloud OAuth client ID for YouTube Data API v3.' },
-  { name: 'YOUTUBE_CLIENT_SECRET', purpose: 'Google Cloud OAuth client secret for token refresh.' },
-  { name: 'YOUTUBE_REFRESH_TOKEN', purpose: 'Long-lived refresh token scoped to youtube.upload.' },
+  { name: 'GEMINI_API_KEY', purpose: 'Generates strict Short-Form and Long-Form scripts with visual, caption, and SFX cues.' },
+  { name: 'YOUTUBE_TOKEN_JSON', purpose: 'Single-line OAuth token JSON scoped to youtube.upload for private uploads.' },
+  { name: 'PIXABAY_API_KEY', purpose: 'Fallback videos and images/3D renders when NASA or Wikimedia return no match.' },
+  { name: 'PEXELS_API_KEY', purpose: 'Optional extra video fallback if NASA, Wikimedia, and Pixabay are empty.' },
+  { name: 'FREESOUND_API_KEY', purpose: 'Optional extra sound effects search after Wikimedia and NASA audio.' },
 ];
 
 export function ArchitectureView() {

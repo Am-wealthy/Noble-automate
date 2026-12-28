@@ -3,42 +3,34 @@ name: Daily YouTube Video
 on:
   workflow_dispatch:
     inputs:
+      format:
+        description: "Video format to build"
+        required: false
+        type: choice
+        options:
+          - short
+          - long
+        default: short
       topic_override:
         description: "Optional topic override (leave blank for auto-topic)"
         required: false
         type: string
         default: ""
       notify_subscribers:
-        description: "Override subscriber notification setting"
+        description: "Notify subscribers on upload"
         required: false
         type: choice
         options:
-          - ""
-          - "true"
           - "false"
-        default: ""
-      pipeline:
-        description: "Which pipeline to run"
+          - "true"
+        default: "false"
+      dry_run:
+        description: "Only generate script blueprint (no video render/upload)"
         required: false
-        type: choice
-        options:
-          - auto
-          - shorts_modal
-          - shorts_best_modal
-          - render_modal
-          - main_py
-        default: auto
-      action:
-        description: "Run once, dry-run, or deploy daily Modal schedule"
-        required: false
-        type: choice
-        options:
-          - run
-          - dry-run
-          - deploy
-        default: run
+        type: boolean
+        default: false
       skip_upload:
-        description: "Render only (skip uploading to YouTube)"
+        description: "Render MP4 & save artifact without uploading to YouTube"
         required: false
         type: boolean
         default: false
@@ -54,7 +46,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  run-pipeline:
+  build-and-upload:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -67,94 +59,65 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Validate pipeline Python syntax
+      - name: Install FFmpeg and fonts
         run: |
-          python -m py_compile pipelines/voiceover_guard.py pipelines/open_media_fetcher.py pipelines/render.py pipelines/shorts_modal.py pipelines/shorts_best_modal.py
-          if [ -f main.py ]; then
-            python -m py_compile main.py
-          fi
-          echo "All present Python pipeline files compiled cleanly."
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
-      - name: Run selected YouTube pipeline
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install --upgrade \
+            google-genai \
+            edge-tts \
+            gTTS \
+            pillow \
+            google-api-python-client \
+            google-auth \
+            google-auth-oauthlib
+
+      - name: Verify Python syntax
+        run: |
+          python -m py_compile pipelines/auto_youtube.py pipelines/open_media_fetcher.py pipelines/voiceover_guard.py
+
+      - name: Run YouTube automation pipeline
         env:
-          PIPELINE_CHOICE: ${{ inputs.pipeline || 'auto' }}
-          ACTION_CHOICE: ${{ inputs.action || 'run' }}
+          VIDEO_FORMAT: ${{ inputs.format || 'short' }}
           TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
-          NOTIFY_SUBSCRIBERS: ${{ inputs.notify_subscribers || '' }}
+          NOTIFY_SUBSCRIBERS: ${{ inputs.notify_subscribers || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
           SKIP_UPLOAD: ${{ inputs.skip_upload && 'true' || 'false' }}
-          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
-          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY }}
           YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
         run: |
           set -euo pipefail
 
-          TARGET="$PIPELINE_CHOICE"
-          if [ "$TARGET" = "auto" ]; then
-            if [ -f main.py ]; then
-              TARGET="main_py"
-            else
-              TARGET="shorts_modal"
-            fi
-          fi
-
-          echo "Selected pipeline: $TARGET (action: $ACTION_CHOICE)"
-
-          if [ "$TARGET" = "main_py" ]; then
-            if [ ! -f main.py ]; then
-              echo "::error::main.py was not found in this repo. Push main.py or select shorts_modal / shorts_best_modal / render_modal instead."
-              exit 1
-            fi
-            if [ -f pipeline/requirements.txt ]; then
-              pip install -r pipeline/requirements.txt
-            fi
-            pip install --upgrade edge-tts gTTS
-            if [ "$ACTION_CHOICE" = "dry-run" ]; then
-              python main.py --dry-run
-            else
-              python main.py
-            fi
-            exit 0
-          fi
-
-          case "$TARGET" in
-            shorts_modal) SCRIPT_PATH="pipelines/shorts_modal.py" ;;
-            shorts_best_modal) SCRIPT_PATH="pipelines/shorts_best_modal.py" ;;
-            render_modal) SCRIPT_PATH="pipelines/render.py" ;;
-            *)
-              echo "::error::Unknown pipeline choice: $TARGET"
-              exit 1
-              ;;
-          esac
-
-          if [ ! -f "$SCRIPT_PATH" ]; then
-            echo "::error::$SCRIPT_PATH not found."
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::error::Add GEMINI_API_KEY in Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
-          if [ -z "${MODAL_TOKEN_ID:-}" ] || [ -z "${MODAL_TOKEN_SECRET:-}" ]; then
-            echo "::error::Add MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in Settings -> Secrets and variables -> Actions to run $SCRIPT_PATH on Modal."
-            exit 1
+          ARGS=(--format "$VIDEO_FORMAT" --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
+          if [ -n "$TOPIC_OVERRIDE" ]; then
+            ARGS+=(--topic "$TOPIC_OVERRIDE")
           fi
-
-          pip install --upgrade modal
-
-          if [ "$ACTION_CHOICE" = "deploy" ]; then
-            modal deploy "$SCRIPT_PATH"
-            exit 0
-          fi
-
-          ARGS=()
-          if [ "$ACTION_CHOICE" = "dry-run" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
           fi
           if [ "$SKIP_UPLOAD" = "true" ]; then
             ARGS+=(--skip-upload)
           fi
-          if [ -n "$TOPIC_OVERRIDE" ]; then
-            ARGS+=(--topic "$TOPIC_OVERRIDE")
-          fi
 
-          modal run "$SCRIPT_PATH" "${ARGS[@]}"
+          python pipelines/auto_youtube.py "${ARGS[@]}"
+
+      - name: Save rendered video & blueprint artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: youtube-output-${{ github.run_number }}
+          path: output/
+          if-no-files-found: ignore
+          retention-days: 7

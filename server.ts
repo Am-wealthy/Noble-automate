@@ -49,7 +49,7 @@ const STORE_PATH = path.join(DATA_DIR, 'studio_store.json');
 const OUTPUT_DIR = path.join(ROOT_DIR, 'output');
 const PIPELINE_SCRIPT = path.join(ROOT_DIR, 'pipeline', 'render_video.py');
 const GENERATE_SCRIPT = path.join(ROOT_DIR, 'pipeline', 'generate_script.py');
-const WORKFLOW_FILE = path.join(ROOT_DIR, '.github', 'workflows', 'daily-youtube-automation.yml');
+const WORKFLOW_FILE = path.join(ROOT_DIR, '.github', 'workflows', 'daily_video.yml');
 const ARCHITECTURE_FILE = path.join(ROOT_DIR, 'ARCHITECTURE.md');
 const REQUIREMENTS_FILE = path.join(ROOT_DIR, 'pipeline', 'requirements.txt');
 
@@ -867,34 +867,36 @@ app.get('/api/media/search', async (req, res) => {
 
 app.get('/api/artifacts/:name', (req, res) => {
   const map: Record<string, { file: string; filename: string }> = {
-    workflow: { file: WORKFLOW_FILE, filename: '.github/workflows/daily-youtube-automation.yml' },
+    workflow: { file: WORKFLOW_FILE, filename: '.github/workflows/daily_video.yml' },
     daily_video: {
       file: path.join(ROOT_DIR, '.github', 'workflows', 'daily_video.yml'),
       filename: '.github/workflows/daily_video.yml',
     },
-    main_py: { file: path.join(ROOT_DIR, 'main.py'), filename: 'main.py' },
-    dashboard_state: {
-      file: path.join(ROOT_DIR, 'dashboard_state.json'),
-      filename: 'dashboard_state.json',
+    auto_youtube: {
+      file: path.join(ROOT_DIR, 'pipelines', 'auto_youtube.py'),
+      filename: 'pipelines/auto_youtube.py',
     },
+    open_media_fetcher: {
+      file: path.join(ROOT_DIR, 'pipelines', 'open_media_fetcher.py'),
+      filename: 'pipelines/open_media_fetcher.py',
+    },
+    voiceover_guard: {
+      file: path.join(ROOT_DIR, 'pipelines', 'voiceover_guard.py'),
+      filename: 'pipelines/voiceover_guard.py',
+    },
+    config: { file: CONFIG_PATH, filename: 'config/channel_config.json' },
     vercel_json: {
       file: path.join(ROOT_DIR, 'vercel.json'),
       filename: 'vercel.json',
+    },
+    dashboard_state: {
+      file: path.join(ROOT_DIR, 'dashboard_state.json'),
+      filename: 'dashboard_state.json',
     },
     render: { file: PIPELINE_SCRIPT, filename: 'pipeline/render_video.py' },
     generator: { file: GENERATE_SCRIPT, filename: 'pipeline/generate_script.py' },
     requirements: { file: REQUIREMENTS_FILE, filename: 'pipeline/requirements.txt' },
     architecture: { file: ARCHITECTURE_FILE, filename: 'ARCHITECTURE.md' },
-    config: { file: CONFIG_PATH, filename: 'config/channel_config.json' },
-    modal_render: { file: path.join(ROOT_DIR, 'pipelines', 'render.py'), filename: 'pipelines/render.py' },
-    shorts_modal: { file: path.join(ROOT_DIR, 'pipelines', 'shorts_modal.py'), filename: 'pipelines/shorts_modal.py' },
-    shorts_best_modal: { file: path.join(ROOT_DIR, 'pipelines', 'shorts_best_modal.py'), filename: 'pipelines/shorts_best_modal.py' },
-    render_colab: { file: path.join(ROOT_DIR, 'pipelines', 'render_colab.ipynb'), filename: 'pipelines/render_colab.ipynb' },
-    voiceover_guard: { file: path.join(ROOT_DIR, 'pipelines', 'voiceover_guard.py'), filename: 'pipelines/voiceover_guard.py' },
-    open_media_fetcher: {
-      file: path.join(ROOT_DIR, 'pipelines', 'open_media_fetcher.py'),
-      filename: 'pipelines/open_media_fetcher.py',
-    },
   };
   const entry = map[req.params.name];
   if (!entry || !fs.existsSync(entry.file)) {
