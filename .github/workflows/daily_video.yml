@@ -69,7 +69,7 @@ jobs:
 
       - name: Validate pipeline Python syntax
         run: |
-          python -m py_compile pipelines/voiceover_guard.py pipelines/render.py pipelines/shorts_modal.py pipelines/shorts_best_modal.py
+          python -m py_compile pipelines/voiceover_guard.py pipelines/open_media_fetcher.py pipelines/render.py pipelines/shorts_modal.py pipelines/shorts_best_modal.py
           if [ -f main.py ]; then
             python -m py_compile main.py
           fi

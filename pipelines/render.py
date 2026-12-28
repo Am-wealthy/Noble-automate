@@ -69,6 +69,10 @@ image = (
     .add_local_dir("pipeline", remote_path="/app/pipeline")
     .add_local_dir("assets", remote_path="/app/assets")
     .add_local_dir("data", remote_path="/app/data")
+    .add_local_file(
+        Path(__file__).resolve().parent / "open_media_fetcher.py",
+        remote_path="/app/pipeline/open_media_fetcher.py",
+    )
 )
 
 # ---------------------------------------------------------------------------
@@ -535,36 +539,53 @@ def _run_shorts_pipeline(
                 "relevance_score": 10.0,
             }
         else:
-            effective_source = "ai" if visual_source == "ai" else "stock"
-            fetched = rv.fetch_scene_media(
-                exact_query=exact_q,
-                broad_query=broad_q,
-                pexels_key=pexels_key,
-                pixabay_key=pixabay_key,
-                coverr_key=coverr_key,
-                cache=cache,
-                assets_dir=assets_dir,
-                used_keys=used_keys,
-                target_width=SHORT_WIDTH,
-                target_height=SHORT_HEIGHT,
-                visual_mode="video_preferred",
-                proper_name=str(sc.get("proper_name") or "").strip(),
-                country_or_region=str(sc.get("country_or_region") or "").strip(),
-                coordinates_or_context=str(sc.get("coordinates_or_context") or "").strip(),
-                search_queries=stock_queries,
-                stock_queries=stock_queries,
-                must_include_any=must_include,
-                reject_if_any=reject_any,
-                narration=str(sc["narration"]),
-                out_dir=out_dir,
-                beat_number=idx,
-                font_path=font_path,
-                aspect_ratio=SHORT_ASPECT_RATIO,
-                visual_prompt=ai_prompt,
-                visual_source=effective_source,
-                fallback_state=ai_state,
-                fluxnote_api_key=fluxnote_key,
-            )
+            fetched: dict[str, Any] | None = None
+            # Try NASA & Wikimedia Commons first (videos strictly prioritized over images)
+            if visual_source != "ai":
+                try:
+                    import open_media_fetcher as omf  # type: ignore
+
+                    open_queries = [q for q in [exact_q, *stock_queries, broad_q] if q]
+                    fetched = omf.fetch_best_visual_media(
+                        open_queries,
+                        assets_dir,
+                        used_urls=used_keys,
+                        pixabay_api_key=pixabay_key,
+                    )
+                except Exception as exc:
+                    log(f"  [open_media] NASA/Wikimedia fallback skipped for beat {idx}: {str(exc)[:100]}")
+
+            if not fetched:
+                effective_source = "ai" if visual_source == "ai" else "stock"
+                fetched = rv.fetch_scene_media(
+                    exact_query=exact_q,
+                    broad_query=broad_q,
+                    pexels_key=pexels_key,
+                    pixabay_key=pixabay_key,
+                    coverr_key=coverr_key,
+                    cache=cache,
+                    assets_dir=assets_dir,
+                    used_keys=used_keys,
+                    target_width=SHORT_WIDTH,
+                    target_height=SHORT_HEIGHT,
+                    visual_mode="video_preferred",
+                    proper_name=str(sc.get("proper_name") or "").strip(),
+                    country_or_region=str(sc.get("country_or_region") or "").strip(),
+                    coordinates_or_context=str(sc.get("coordinates_or_context") or "").strip(),
+                    search_queries=stock_queries,
+                    stock_queries=stock_queries,
+                    must_include_any=must_include,
+                    reject_if_any=reject_any,
+                    narration=str(sc["narration"]),
+                    out_dir=out_dir,
+                    beat_number=idx,
+                    font_path=font_path,
+                    aspect_ratio=SHORT_ASPECT_RATIO,
+                    visual_prompt=ai_prompt,
+                    visual_source=effective_source,
+                    fallback_state=ai_state,
+                    fluxnote_api_key=fluxnote_key,
+                )
             if not fetched:
                 raise RuntimeError(f"Could not fetch or generate media for beat {idx}.")
             media = fetched
@@ -576,6 +597,14 @@ def _run_shorts_pipeline(
         # Avoid double-playing chapter_boom (handled precisely in master mix below)
         sfx_tag = str(sc.get("sfx_tag") or "none").strip()
         sfx_path = rv.resolve_sfx_cue(sfx_tag, sfx_dir, freesound_key, cache)
+        if not sfx_path and sfx_tag and sfx_tag.lower() != "none":
+            try:
+                import open_media_fetcher as omf  # type: ignore
+
+                sfx_hit = omf.fetch_best_sfx(sfx_tag, sfx_dir, freesound_api_key=freesound_key)
+                sfx_path = Path(sfx_hit["path"]) if sfx_hit.get("path") else None
+            except Exception as exc:
+                log(f"  [open_media] SFX fallback skipped for beat {idx}: {str(exc)[:100]}")
 
         motion = MOTION_CYCLE[(idx - 1) % len(MOTION_CYCLE)]
         seg_mp4 = work_dir / f"seg_{idx:02d}.mp4"

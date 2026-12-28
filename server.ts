@@ -33,6 +33,7 @@ import {
   getRemoteDashboardState,
   saveRemoteDashboardState,
 } from './server/githubControl.ts';
+import { searchOpenMedia } from './server/openMedia.ts';
 import {
   CloudflareFluxError,
   generateWithCloudflareFlux2Dev,
@@ -844,6 +845,26 @@ app.post('/api/images/generate', express.json({ limit: '8mb' }), async (req, res
   }
 });
 
+app.get('/api/media/search', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawKind = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : 'visual';
+    const kind: 'visual' | 'sfx' | 'all' =
+      rawKind === 'sfx' ? 'sfx' : rawKind === 'all' ? 'all' : 'visual';
+    if (!q) {
+      res.status(400).json({ error: 'Enter a search query.' });
+      return;
+    }
+    const result = await searchOpenMedia({ query: q, kind });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to search Wikimedia/NASA media.',
+    });
+  }
+});
+
 app.get('/api/artifacts/:name', (req, res) => {
   const map: Record<string, { file: string; filename: string }> = {
     workflow: { file: WORKFLOW_FILE, filename: '.github/workflows/daily-youtube-automation.yml' },
@@ -870,6 +891,10 @@ app.get('/api/artifacts/:name', (req, res) => {
     shorts_best_modal: { file: path.join(ROOT_DIR, 'pipelines', 'shorts_best_modal.py'), filename: 'pipelines/shorts_best_modal.py' },
     render_colab: { file: path.join(ROOT_DIR, 'pipelines', 'render_colab.ipynb'), filename: 'pipelines/render_colab.ipynb' },
     voiceover_guard: { file: path.join(ROOT_DIR, 'pipelines', 'voiceover_guard.py'), filename: 'pipelines/voiceover_guard.py' },
+    open_media_fetcher: {
+      file: path.join(ROOT_DIR, 'pipelines', 'open_media_fetcher.py'),
+      filename: 'pipelines/open_media_fetcher.py',
+    },
   };
   const entry = map[req.params.name];
   if (!entry || !fs.existsSync(entry.file)) {

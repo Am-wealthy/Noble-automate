@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, Download, Play } from 'lucide-react';
 import type { DocumentaryScript, PipelineJob, RuntimeStatus } from '../types/studio.ts';
+import { OpenMediaFinder } from './OpenMediaFinder.tsx';
 
 interface PipelineCloudViewProps {
   scripts: DocumentaryScript[];
@@ -13,6 +14,7 @@ const ARTIFACT_TABS = [
   { id: 'daily_video', label: 'daily_video.yml' },
   { id: 'workflow', label: 'daily-youtube-automation.yml' },
   { id: 'modal_render', label: 'render.py' },
+  { id: 'open_media_fetcher', label: 'open_media_fetcher.py' },
   { id: 'shorts_modal', label: 'shorts_modal.py' },
   { id: 'shorts_best_modal', label: 'shorts_best_modal.py' },
   { id: 'voiceover_guard', label: 'voiceover_guard.py' },
@@ -310,6 +312,8 @@ export function PipelineCloudView({
           </div>
         )}
       </section>
+
+      <OpenMediaFinder />
 
       <section className="space-y-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
