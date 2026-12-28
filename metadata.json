@@ -1,0 +1,6 @@
+{
+  "name": "DocuStream Studio",
+  "description": "Automated YouTube documentary and Shorts production studio with AI scripting, storyboard control, GitHub remote scheduling, Remotion renderers, and Modal GPU pipelines.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
