@@ -10,9 +10,12 @@ interface PipelineCloudViewProps {
 }
 
 const ARTIFACT_TABS = [
+  { id: 'daily_video', label: 'daily_video.yml' },
+  { id: 'workflow', label: 'daily-youtube-automation.yml' },
   { id: 'modal_render', label: 'render.py' },
   { id: 'shorts_modal', label: 'shorts_modal.py' },
   { id: 'shorts_best_modal', label: 'shorts_best_modal.py' },
+  { id: 'voiceover_guard', label: 'voiceover_guard.py' },
   { id: 'render_colab', label: 'render_colab.ipynb' },
   { id: 'config', label: 'channel_config.json' },
   { id: 'vercel_json', label: 'vercel.json' },
@@ -32,7 +35,7 @@ export function PipelineCloudView({
   const [actionError, setActionError] = useState('');
   const [actionStatus, setActionStatus] = useState('');
 
-  const [artifactTab, setArtifactTab] = useState<ArtifactId>('modal_render');
+  const [artifactTab, setArtifactTab] = useState<ArtifactId>('daily_video');
   const [artifactContent, setArtifactContent] = useState('');
   const [artifactFilename, setArtifactFilename] = useState('');
   const [artifactLoading, setArtifactLoading] = useState(false);
@@ -321,8 +324,8 @@ export function PipelineCloudView({
         </div>
 
         <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 pt-3 bg-slate-50/70">
-            <div className="flex items-center gap-4 overflow-x-auto">
+          <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 pt-3 bg-slate-50/70">
+            <div className="flex min-w-0 flex-1 items-center gap-4 overflow-x-auto">
               {ARTIFACT_TABS.map((tab) => {
                 const active = artifactTab === tab.id;
                 return (

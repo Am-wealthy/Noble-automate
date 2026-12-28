@@ -869,6 +869,7 @@ app.get('/api/artifacts/:name', (req, res) => {
     shorts_modal: { file: path.join(ROOT_DIR, 'pipelines', 'shorts_modal.py'), filename: 'pipelines/shorts_modal.py' },
     shorts_best_modal: { file: path.join(ROOT_DIR, 'pipelines', 'shorts_best_modal.py'), filename: 'pipelines/shorts_best_modal.py' },
     render_colab: { file: path.join(ROOT_DIR, 'pipelines', 'render_colab.ipynb'), filename: 'pipelines/render_colab.ipynb' },
+    voiceover_guard: { file: path.join(ROOT_DIR, 'pipelines', 'voiceover_guard.py'), filename: 'pipelines/voiceover_guard.py' },
   };
   const entry = map[req.params.name];
   if (!entry || !fs.existsSync(entry.file)) {

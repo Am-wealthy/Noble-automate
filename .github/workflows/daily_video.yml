@@ -1,0 +1,160 @@
+name: Daily YouTube Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic_override:
+        description: "Optional topic override (leave blank for auto-topic)"
+        required: false
+        type: string
+        default: ""
+      notify_subscribers:
+        description: "Override subscriber notification setting"
+        required: false
+        type: choice
+        options:
+          - ""
+          - "true"
+          - "false"
+        default: ""
+      pipeline:
+        description: "Which pipeline to run"
+        required: false
+        type: choice
+        options:
+          - auto
+          - shorts_modal
+          - shorts_best_modal
+          - render_modal
+          - main_py
+        default: auto
+      action:
+        description: "Run once, dry-run, or deploy daily Modal schedule"
+        required: false
+        type: choice
+        options:
+          - run
+          - dry-run
+          - deploy
+        default: run
+      skip_upload:
+        description: "Render only (skip uploading to YouTube)"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # 06:00 Africa/Lagos (UTC+1) = 05:00 UTC every day
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-youtube-video
+  cancel-in-progress: false
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate pipeline Python syntax
+        run: |
+          python -m py_compile pipelines/voiceover_guard.py pipelines/render.py pipelines/shorts_modal.py pipelines/shorts_best_modal.py
+          if [ -f main.py ]; then
+            python -m py_compile main.py
+          fi
+          echo "All present Python pipeline files compiled cleanly."
+
+      - name: Run selected YouTube pipeline
+        env:
+          PIPELINE_CHOICE: ${{ inputs.pipeline || 'auto' }}
+          ACTION_CHOICE: ${{ inputs.action || 'run' }}
+          TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
+          NOTIFY_SUBSCRIBERS: ${{ inputs.notify_subscribers || '' }}
+          SKIP_UPLOAD: ${{ inputs.skip_upload && 'true' || 'false' }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+
+          TARGET="$PIPELINE_CHOICE"
+          if [ "$TARGET" = "auto" ]; then
+            if [ -f main.py ]; then
+              TARGET="main_py"
+            else
+              TARGET="shorts_modal"
+            fi
+          fi
+
+          echo "Selected pipeline: $TARGET (action: $ACTION_CHOICE)"
+
+          if [ "$TARGET" = "main_py" ]; then
+            if [ ! -f main.py ]; then
+              echo "::error::main.py was not found in this repo. Push main.py or select shorts_modal / shorts_best_modal / render_modal instead."
+              exit 1
+            fi
+            if [ -f pipeline/requirements.txt ]; then
+              pip install -r pipeline/requirements.txt
+            fi
+            pip install --upgrade edge-tts gTTS
+            if [ "$ACTION_CHOICE" = "dry-run" ]; then
+              python main.py --dry-run
+            else
+              python main.py
+            fi
+            exit 0
+          fi
+
+          case "$TARGET" in
+            shorts_modal) SCRIPT_PATH="pipelines/shorts_modal.py" ;;
+            shorts_best_modal) SCRIPT_PATH="pipelines/shorts_best_modal.py" ;;
+            render_modal) SCRIPT_PATH="pipelines/render.py" ;;
+            *)
+              echo "::error::Unknown pipeline choice: $TARGET"
+              exit 1
+              ;;
+          esac
+
+          if [ ! -f "$SCRIPT_PATH" ]; then
+            echo "::error::$SCRIPT_PATH not found."
+            exit 1
+          fi
+
+          if [ -z "${MODAL_TOKEN_ID:-}" ] || [ -z "${MODAL_TOKEN_SECRET:-}" ]; then
+            echo "::error::Add MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in Settings -> Secrets and variables -> Actions to run $SCRIPT_PATH on Modal."
+            exit 1
+          fi
+
+          pip install --upgrade modal
+
+          if [ "$ACTION_CHOICE" = "deploy" ]; then
+            modal deploy "$SCRIPT_PATH"
+            exit 0
+          fi
+
+          ARGS=()
+          if [ "$ACTION_CHOICE" = "dry-run" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "$SKIP_UPLOAD" = "true" ]; then
+            ARGS+=(--skip-upload)
+          fi
+          if [ -n "$TOPIC_OVERRIDE" ]; then
+            ARGS+=(--topic "$TOPIC_OVERRIDE")
+          fi
+
+          modal run "$SCRIPT_PATH" "${ARGS[@]}"
