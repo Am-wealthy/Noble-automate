@@ -411,21 +411,78 @@ def _run_shorts_pipeline(
     scene_cues: list[list[tuple[float, float, str]]] = []
     scene_durations: list[float] = []
 
+    fallback_voices = list(
+        dict.fromkeys([
+            voice,
+            "en-US-AndrewMultilingualNeural",
+            "en-US-AndrewNeural",
+            "en-US-BrianNeural",
+            "en-US-ChristopherNeural",
+            "en-GB-RyanNeural",
+        ])
+    )
+
     for idx, sc in enumerate(scenes, start=1):
         vo_path = work_dir / f"vo_{idx:02d}.mp3"
         lead_pause = 0.0 if idx == 1 else 0.18
-        cues = asyncio.run(
-            rv.synthesize_voiceover_with_cues(
-                text=str(sc["narration"]),
-                voice=voice,
-                out_mp3=vo_path,
-                rate=DEFAULT_RATE,
-                pitch=DEFAULT_PITCH,
-                sentence_pause_sec=0.32,
-                leading_silence_sec=lead_pause,
-            )
-        )
-        dur = max(1.5, float(rv.probe_duration(vo_path)))
+        narration_text = str(sc["narration"]).strip()
+        word_cnt = len(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?", narration_text))
+        min_expected_dur = 0.45 if word_cnt <= 3 else max(0.6, word_cnt / 4.2)
+
+        cues: list[tuple[float, float, str]] = []
+        dur = 0.0
+        last_tts_err = "unknown"
+        synth_ok = False
+
+        for cand_voice in fallback_voices:
+            for attempt in range(1, 4):
+                try:
+                    raw_cues = asyncio.run(
+                        asyncio.wait_for(
+                            rv.synthesize_voiceover_with_cues(
+                                text=narration_text,
+                                voice=cand_voice,
+                                out_mp3=vo_path,
+                                rate=DEFAULT_RATE,
+                                pitch=DEFAULT_PITCH,
+                                sentence_pause_sec=0.32,
+                                leading_silence_sec=lead_pause,
+                            ),
+                            timeout=120.0,
+                        )
+                    )
+                    dur = float(rv.probe_duration(vo_path)) if vo_path.is_file() else 0.0
+                    if vo_path.is_file() and vo_path.stat().st_size >= 1024 and dur >= min_expected_dur:
+                        cues = [
+                            (float(s), min(dur, float(e)), str(t))
+                            for s, e, t in (raw_cues or [])
+                            if float(s) < dur and min(dur, float(e)) > float(s) + 0.04
+                        ]
+                        synth_ok = True
+                        break
+                    last_tts_err = f"{cand_voice} attempt {attempt}: truncated audio ({dur:.2f}s < {min_expected_dur:.2f}s)"
+                    log(f"  [TTS retry] Beat {idx}: {last_tts_err}")
+                except Exception as exc:
+                    last_tts_err = f"{cand_voice} attempt {attempt}: {str(exc)[:120]}"
+                    log(f"  [TTS retry] Beat {idx}: {last_tts_err}")
+            if synth_ok:
+                break
+
+        if not synth_ok:
+            # Independent gTTS fallback so voiceover never drops out silently
+            from gtts import gTTS
+
+            log(f"  [TTS fallback] Beat {idx}: switching to gTTS after Edge-TTS retries failed...")
+            gTTS(text=narration_text, lang="en", slow=False).save(str(vo_path))
+            dur = float(rv.probe_duration(vo_path)) if vo_path.is_file() else 0.0
+            if not vo_path.is_file() or vo_path.stat().st_size < 1024 or dur < min_expected_dur:
+                raise RuntimeError(f"Voiceover failed for beat {idx} ({last_tts_err}; gTTS dur={dur:.2f}s)")
+            toks = narration_text.split()
+            groups = [" ".join(toks[i : i + 4]) for i in range(0, len(toks), 4)] or [narration_text]
+            step = dur / len(groups)
+            cues = [(i * step, (i + 1) * step, g) for i, g in enumerate(groups)]
+
+        dur = max(1.5, dur)
         scene_voice_files.append(vo_path)
         scene_cues.append(cues)
         scene_durations.append(dur)

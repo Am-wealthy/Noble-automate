@@ -53,6 +53,7 @@ cpu_image = (
     .pip_install(
         "google-genai>=1.0.0",
         "edge-tts>=7.0.0",
+        "gTTS>=2.5.3",
         "google-api-python-client>=2.140.0",
         "google-auth>=2.34.0",
         "google-auth-oauthlib>=1.2.1",
@@ -676,39 +677,95 @@ def generate_blokwise_blueprint(topic: str, gemini_api_key: str) -> dict[str, An
 # ---------------------------------------------------------------------------
 # 4. Audio-First TTS, Local Cached Foley SFX & 3-Layer FFmpeg Mixing (CPU)
 # ---------------------------------------------------------------------------
+def _estimate_min_speech_sec(text: str) -> float:
+    words = len(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?", text or ""))
+    if words == 0:
+        return 0.0
+    if words <= 3:
+        return 0.45
+    return max(0.6, words / 4.2)
+
+
+def _even_act_cues(text: str, dur: float) -> list[tuple[float, float, str]]:
+    toks = text.split()
+    groups = [" ".join(toks[i : i + 4]) for i in range(0, len(toks), 4)] or [text]
+    step = dur / len(groups)
+    return [(i * step, (i + 1) * step, g) for i, g in enumerate(groups)]
+
+
 async def _synth_edge_tts_act(text: str, out_mp3: Path) -> list[tuple[float, float, str]]:
     import edge_tts
 
-    comm = edge_tts.Communicate(text=text, voice=TTS_VOICE, rate=TTS_RATE, pitch=TTS_PITCH)
-    audio_chunks: list[bytes] = []
-    word_events: list[tuple[float, float, str]] = []
-    async for chunk in comm.stream():
-        ctype = chunk.get("type")
-        if ctype == "audio":
-            audio_chunks.append(chunk["data"])
-        elif ctype == "WordBoundary":
-            st = float(chunk.get("offset", 0)) / 10_000_000.0
-            dr = max(0.08, float(chunk.get("duration", 0)) / 10_000_000.0)
-            w = str(chunk.get("text") or "").strip()
-            if w:
-                word_events.append((st, st + dr, w))
-    if not audio_chunks:
-        raise RuntimeError(f"edge-tts returned empty audio for act text: {text[:80]!r}")
-    out_mp3.write_bytes(b"".join(audio_chunks))
+    ordered_voices = list(
+        dict.fromkeys([
+            TTS_VOICE,
+            "en-US-AndrewMultilingualNeural",
+            "en-US-AndrewNeural",
+            "en-US-BrianNeural",
+            "en-GB-RyanNeural",
+        ])
+    )
+    min_dur = _estimate_min_speech_sec(text)
+    last_reason = "unknown"
 
-    dur = max(1.0, _probe_duration(out_mp3))
-    if not word_events:
-        toks = text.split()
-        groups = [" ".join(toks[i : i + 4]) for i in range(0, len(toks), 4)] or [text]
-        step = dur / len(groups)
-        return [(i * step, (i + 1) * step, g) for i, g in enumerate(groups)]
-    cues: list[tuple[float, float, str]] = []
-    for i in range(0, len(word_events), 4):
-        grp = word_events[i : i + 4]
-        s = grp[0][0]
-        e = max(s + 0.25, min(dur, grp[-1][1]))
-        cues.append((s, e, " ".join(x[2] for x in grp)))
-    return cues
+    for voice in ordered_voices:
+        for attempt in range(1, 4):
+            try:
+                comm = edge_tts.Communicate(text=text, voice=voice, rate=TTS_RATE, pitch=TTS_PITCH)
+                audio_chunks: list[bytes] = []
+                word_events: list[tuple[float, float, str]] = []
+
+                async def _collect() -> None:
+                    async for chunk in comm.stream():
+                        ctype = chunk.get("type")
+                        if ctype == "audio":
+                            audio_chunks.append(chunk["data"])
+                        elif ctype == "WordBoundary":
+                            st = float(chunk.get("offset", 0)) / 10_000_000.0
+                            dr = max(0.08, float(chunk.get("duration", 0)) / 10_000_000.0)
+                            w = str(chunk.get("text") or "").strip()
+                            if w:
+                                word_events.append((st, st + dr, w))
+
+                await asyncio.wait_for(_collect(), timeout=90.0)
+                if not audio_chunks:
+                    last_reason = f"{voice} attempt {attempt}: empty audio"
+                    continue
+                out_mp3.write_bytes(b"".join(audio_chunks))
+                dur = _probe_duration(out_mp3)
+                if out_mp3.stat().st_size < 1024 or dur < min_dur:
+                    last_reason = f"{voice} attempt {attempt}: truncated ({dur:.2f}s<{min_dur:.2f}s)"
+                    log(f"  [TTS retry] {last_reason}")
+                    await asyncio.sleep(1.2 * attempt)
+                    continue
+
+                if not word_events:
+                    return _even_act_cues(text, dur)
+                cues: list[tuple[float, float, str]] = []
+                for i in range(0, len(word_events), 4):
+                    grp = word_events[i : i + 4]
+                    s = grp[0][0]
+                    e = max(s + 0.25, min(dur, grp[-1][1]))
+                    if s < dur:
+                        cues.append((s, e, " ".join(x[2] for x in grp)))
+                return cues or _even_act_cues(text, dur)
+            except Exception as exc:
+                last_reason = f"{voice} attempt {attempt}: {str(exc)[:120]}"
+                log(f"  [TTS retry] {last_reason}")
+                await asyncio.sleep(1.2 * attempt)
+
+    try:
+        from gtts import gTTS
+        log("  [TTS fallback] Switching to gTTS after Edge-TTS retries failed...")
+        await asyncio.to_thread(lambda: gTTS(text=text, lang="en", slow=False).save(str(out_mp3)))
+        dur = _probe_duration(out_mp3)
+        if out_mp3.is_file() and out_mp3.stat().st_size >= 1024 and dur >= min_dur:
+            return _even_act_cues(text, dur)
+        last_reason = f"gTTS truncated ({dur:.2f}s<{min_dur:.2f}s)"
+    except Exception as exc:
+        last_reason = f"gTTS error: {str(exc)[:120]}"
+
+    raise RuntimeError(f"All voiceover fallbacks failed for act text {text[:80]!r}: {last_reason}")
 
 
 def ensure_sfx_library(sfx_dir: Path) -> dict[str, Path]:
@@ -879,7 +936,7 @@ def _mix_three_layer_audio_and_mux(
         ms = int(round(tm["start_sec"] * 1000))
         lbl = f"[vact{i}]"
         filter_parts.append(
-            f"[{idx_cursor}:a]{norm_a},atrim=0:{tm['duration_sec']:.3f},adelay={ms}|{ms},asetpts=PTS-STARTPTS{lbl}"
+            f"[{idx_cursor}:a]{norm_a},asetpts=PTS-STARTPTS,adelay={ms}|{ms}{lbl}"
         )
         vo_labels.append(lbl)
         idx_cursor += 1
@@ -911,7 +968,7 @@ def _mix_three_layer_audio_and_mux(
             f"[{idx_cursor}:a]{norm_a},atrim=0:{act_d:.3f},asetpts=PTS-STARTPTS,"
             f"volume='{vol_expr}':eval=frame,"
             f"afade=t=in:st=0:d=0.03,afade=t=out:st={fade_out_st:.2f}:d=0.35,"
-            f"adelay={ms}|{ms},asetpts=PTS-STARTPTS{lbl}"
+            f"asetpts=PTS-STARTPTS,adelay={ms}|{ms}{lbl}"
         )
         sfx_labels.append(lbl)
         idx_cursor += 1

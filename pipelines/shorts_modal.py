@@ -59,6 +59,7 @@ image = (
     .pip_install(
         "google-genai>=1.0.0",
         "edge-tts>=7.0.0",
+        "gTTS>=2.5.3",
         "requests>=2.32.0",
         "torch",
         "diffusers",
@@ -539,6 +540,34 @@ def animate_hero_scenes_on_gpu(
 # ---------------------------------------------------------------------------
 # 4. Audio (Edge-TTS, Synthesized Dark Ambient BGM, Captions) & FFmpeg Assembly
 # ---------------------------------------------------------------------------
+def _estimate_min_speech_sec(text: str) -> float:
+    words = len(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?", text or ""))
+    if words == 0:
+        return 0.0
+    if words <= 3:
+        return 0.45
+    return max(0.6, words / 4.2)
+
+
+def _is_voice_file_valid(path: Path, text: str) -> tuple[bool, float, str]:
+    if not path.is_file() or path.stat().st_size < 1024:
+        return False, 0.0, "missing_or_tiny"
+    dur = _probe_duration(path)
+    min_dur = _estimate_min_speech_sec(text)
+    if dur <= 0.3:
+        return False, dur, f"bad_duration({dur:.2f}s)"
+    if dur < min_dur:
+        return False, dur, f"truncated({dur:.2f}s<{min_dur:.2f}s)"
+    return True, dur, "ok"
+
+
+def _even_caption_cues(text: str, dur: float, chunk_size: int = 4) -> list[tuple[float, float, str]]:
+    toks = text.split()
+    groups = [" ".join(toks[i : i + chunk_size]) for i in range(0, len(toks), chunk_size)] or [text]
+    step = dur / len(groups)
+    return [(round(i * step, 3), round((i + 1) * step, 3), g) for i, g in enumerate(groups)]
+
+
 async def _synthesize_edge_tts(
     text: str,
     out_mp3: Path,
@@ -546,41 +575,80 @@ async def _synthesize_edge_tts(
     rate: str = TTS_RATE,
     pitch: str = TTS_PITCH,
 ) -> list[tuple[float, float, str]]:
-    """Synthesize spoken narration via edge-tts and return sentence/phrase caption cues."""
+    """Synthesize verified, non-truncated narration via Edge-TTS fallback chain + gTTS fallback."""
     import edge_tts
 
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-    word_events: list[tuple[float, float, str]] = []
-    audio_chunks: list[bytes] = []
+    ordered_voices = list(
+        dict.fromkeys([
+            voice,
+            "en-US-AndrewMultilingualNeural",
+            "en-US-AndrewNeural",
+            "en-US-BrianNeural",
+            "en-US-ChristopherNeural",
+            "en-GB-RyanNeural",
+        ])
+    )
+    last_reason = "unknown"
 
-    async for chunk in communicate.stream():
-        ctype = chunk.get("type")
-        if ctype == "audio":
-            audio_chunks.append(chunk["data"])
-        elif ctype == "WordBoundary":
-            offset_sec = float(chunk.get("offset", 0)) / 10_000_000.0
-            dur_sec = max(0.08, float(chunk.get("duration", 0)) / 10_000_000.0)
-            word = str(chunk.get("text") or "").strip()
-            if word:
-                word_events.append((offset_sec, offset_sec + dur_sec, word))
+    for cand_voice in ordered_voices:
+        for attempt in range(1, 4):
+            try:
+                communicate = edge_tts.Communicate(text=text, voice=cand_voice, rate=rate, pitch=pitch)
+                word_events: list[tuple[float, float, str]] = []
+                audio_chunks: list[bytes] = []
 
-    if not audio_chunks:
-        raise RuntimeError(f"edge-tts returned empty audio for text: {text[:80]!r}")
-    out_mp3.write_bytes(b"".join(audio_chunks))
+                async def _collect() -> None:
+                    async for chunk in communicate.stream():
+                        ctype = chunk.get("type")
+                        if ctype == "audio":
+                            audio_chunks.append(chunk["data"])
+                        elif ctype == "WordBoundary":
+                            offset_sec = float(chunk.get("offset", 0)) / 10_000_000.0
+                            dur_sec = max(0.08, float(chunk.get("duration", 0)) / 10_000_000.0)
+                            word = str(chunk.get("text") or "").strip()
+                            if word:
+                                word_events.append((offset_sec, offset_sec + dur_sec, word))
 
-    dur = max(0.5, _probe_duration(out_mp3))
-    if not word_events:
-        return [(0.0, dur, text)]
+                await asyncio.wait_for(_collect(), timeout=90.0)
+                if not audio_chunks:
+                    last_reason = f"{cand_voice} attempt {attempt}: empty audio"
+                    continue
+                out_mp3.write_bytes(b"".join(audio_chunks))
+                ok, dur, reason = _is_voice_file_valid(out_mp3, text)
+                if not ok:
+                    last_reason = f"{cand_voice} attempt {attempt}: {reason}"
+                    log(f"  [TTS retry] {last_reason}")
+                    await asyncio.sleep(1.2 * attempt)
+                    continue
 
-    # Group words into crisp 4-word caption chunks for punchy centered Shorts readability
-    cues: list[tuple[float, float, str]] = []
-    chunk_size = 4
-    for i in range(0, len(word_events), chunk_size):
-        grp = word_events[i : i + chunk_size]
-        start = grp[0][0]
-        end = max(start + 0.25, grp[-1][1])
-        cues.append((start, min(dur, end), " ".join(g[2] for g in grp)))
-    return cues
+                if not word_events:
+                    return _even_caption_cues(text, dur)
+                cues: list[tuple[float, float, str]] = []
+                for i in range(0, len(word_events), 4):
+                    grp = word_events[i : i + 4]
+                    start = grp[0][0]
+                    end = max(start + 0.25, grp[-1][1])
+                    if start < dur:
+                        cues.append((start, min(dur, end), " ".join(g[2] for g in grp)))
+                return cues or _even_caption_cues(text, dur)
+            except Exception as exc:
+                last_reason = f"{cand_voice} attempt {attempt}: {str(exc)[:120]}"
+                log(f"  [TTS retry] {last_reason}")
+                await asyncio.sleep(1.2 * attempt)
+
+    # Independent gTTS fallback so narration never drops out
+    try:
+        from gtts import gTTS
+        log("  [TTS fallback] Switching to gTTS after Edge-TTS retries failed...")
+        await asyncio.to_thread(lambda: gTTS(text=text, lang="en", slow=False).save(str(out_mp3)))
+        ok, dur, reason = _is_voice_file_valid(out_mp3, text)
+        if ok:
+            return _even_caption_cues(text, dur)
+        last_reason = f"gTTS: {reason}"
+    except Exception as exc:
+        last_reason = f"gTTS error: {str(exc)[:120]}"
+
+    raise RuntimeError(f"All voiceover fallbacks failed for text {text[:80]!r}: {last_reason}")
 
 
 def _format_ass_ts(sec: float) -> str:
@@ -738,12 +806,17 @@ def _stitch_with_xfade(
         inputs.extend(["-i", str(p)])
 
     parts: list[str] = []
+    actual_durs = [max(0.5, _probe_duration(p) or d) for p, d in zip(clip_paths, clip_durations)]
     for i in range(len(clip_paths)):
         parts.append(f"[{i}:v]fps={OUT_FPS},format=yuv420p,setsar=1,settb=AVTB[v{i}]")
-        parts.append(f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a{i}]")
+        parts.append(
+            f"[{i}:a]aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"apad=whole_dur={actual_durs[i]:.3f},atrim=0:{actual_durs[i]:.3f},asetpts=PTS-STARTPTS[a{i}]"
+        )
 
     offsets: list[float] = [0.0]
-    acc_dur = clip_durations[0]
+    acc_dur = actual_durs[0]
     prev_v = "v0"
     prev_a = "a0"
     for i in range(1, len(clip_paths)):
@@ -753,7 +826,7 @@ def _stitch_with_xfade(
         out_a = f"xa{i}"
         parts.append(f"[{prev_v}][v{i}]xfade=transition=fade:duration={XFADE_SEC:.2f}:offset={offset:.3f}[{out_v}]")
         parts.append(f"[{prev_a}][a{i}]acrossfade=d={XFADE_SEC:.2f}:c1=tri:c2=tri[{out_a}]")
-        acc_dur = offset + clip_durations[i]
+        acc_dur = offset + actual_durs[i]
         prev_v = out_v
         prev_a = out_a
 
