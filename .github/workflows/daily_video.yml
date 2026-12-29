@@ -87,6 +87,14 @@ jobs:
             google-auth \
             google-auth-oauthlib
 
+      - name: Restore video history cache (prevents duplicate topics & clips)
+        uses: actions/cache@v4
+        with:
+          path: output_history
+          key: yt-history-${{ github.run_id }}
+          restore-keys: |
+            yt-history-
+
       - name: Verify Python syntax
         run: |
           python -m py_compile pipelines/auto_youtube.py pipelines/open_media_fetcher.py pipelines/voiceover_guard.py
@@ -112,7 +120,7 @@ jobs:
             exit 1
           fi
 
-          ARGS=(--format "$VIDEO_FORMAT" --bgm "$BGM_TRACK" --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
+          ARGS=(--format "$VIDEO_FORMAT" --bgm "$BGM_TRACK" --history output_history/history.json --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
           if [ -n "$TOPIC_OVERRIDE" ]; then
             ARGS+=(--topic "$TOPIC_OVERRIDE")
           fi
