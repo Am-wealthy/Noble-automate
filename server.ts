@@ -346,7 +346,7 @@ function sanitizeGeneratedScript(
       ? raw.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 15)
       : hashtags.map((h) => h.replace(/^#/, '')),
     niche,
-    model: 'gemini-2.5-flash',
+    model: 'gemini-helium',
     createdAt: now,
     updatedAt: now,
     chapters,
@@ -549,7 +549,7 @@ IMPORTANT: Stay 100% locked on the single chosen topic from first word to last. 
 ${pastTitlesList}`;
 
     const interaction = await ai.interactions.create({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-helium',
       system_instruction: format === 'short' ? SHORTS_SYSTEM_INSTRUCTION : DOCUMENTARY_SYSTEM_INSTRUCTION,
       input: userPrompt,
       response_format: {

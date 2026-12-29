@@ -234,7 +234,12 @@ Return ONLY valid JSON matching this exact structure (no markdown fences, no com
   ]
 }}"""
 
-    models = ("gemini-2.5-flash", "gemini-2.0-flash")
+    env_model = os.getenv("GEMINI_MODEL", "").strip()
+    models = tuple(
+        dict.fromkeys(
+            [m for m in (env_model, "gemini-3.8-flash", "gemini-helium", "gemini-3.5-flash-lite") if m]
+        )
+    )
     last_err = ""
     for model_name in models:
         for attempt in range(1, 3):
@@ -244,7 +249,6 @@ Return ONLY valid JSON matching this exact structure (no markdown fences, no com
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.7,
                     ),
                 )
                 data = _parse_json_object(resp.text or "")
@@ -253,8 +257,11 @@ Return ONLY valid JSON matching this exact structure (no markdown fences, no com
                     raise ValueError("Gemini returned zero scenes.")
                 return _normalize_script(data, topic, video_format)
             except Exception as exc:
-                last_err = f"{model_name} attempt {attempt}: {str(exc)[:180]}"
+                err_str = str(exc)
+                last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
                 log(f"  [script] retry after error: {last_err}")
+                if "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
+                    break
 
     raise RuntimeError(f"Script generation failed: {last_err}")
 
@@ -413,7 +420,12 @@ Return ONLY valid JSON (no markdown fences, no commentary):
   ]
 }}"""
 
-    models = ("gemini-2.5-flash", "gemini-2.0-flash")
+    env_model = os.getenv("GEMINI_MODEL", "").strip()
+    models = tuple(
+        dict.fromkeys(
+            [m for m in (env_model, "gemini-3.8-flash", "gemini-helium", "gemini-3.5-flash-lite") if m]
+        )
+    )
     last_err = ""
     for model_name in models:
         for attempt in range(1, 3):
@@ -423,15 +435,17 @@ Return ONLY valid JSON (no markdown fences, no commentary):
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.7,
                     ),
                 )
                 data = _parse_json_object(resp.text or "")
                 items = _normalize_listicle(data, topic)
                 return items
             except Exception as exc:
-                last_err = f"{model_name} attempt {attempt}: {str(exc)[:180]}"
+                err_str = str(exc)
+                last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
                 log(f"  [listicle] retry after error: {last_err}")
+                if "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
+                    break
 
     raise RuntimeError(f"Listicle generation failed: {last_err}")
 
