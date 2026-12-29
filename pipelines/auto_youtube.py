@@ -34,7 +34,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -538,20 +538,31 @@ def generate_visual_listicle_with_gemini(
 
     prompt = f"""Create ONE completely original visual YouTube Short countdown (NO voiceover clutter, smooth 6-second holds per item) strictly about: "{topic}"
 {avoid_block}
+STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
+- EVERY single item MUST literally belong to "{topic}" (e.g., if the topic is places, ONLY real famous geographic places; if animals, ONLY real named animal species; never mix categories or drift off-topic).
+- EVERY single item MUST be a REAL, well-known, visually recognizable subject that has real photographs on Wikipedia/Wikimedia Commons.
+- `name` and `canonical_name` MUST match the exact real-world place/animal/landmark/object (NEVER invent names or swap in something else).
+- Every `search_queries` entry MUST contain the EXACT `canonical_name` (NO generic queries like "beautiful place", "tropical island", "nature video", or "luxury travel" — those cause wrong videos!).
+- Provide `must_match_terms`: 1-2 short identifying keywords from `canonical_name` that MUST appear in a video or photo's title/tags/description to prove it really shows this exact item.
+- Provide `forbidden_terms`: 0-3 homonym trap words to reject if relevant (e.g. for "Monaco" -> ["monaco car", "monaco shirt"]; otherwise []).
+
 REQUIRED ELEMENTS (do NOT skip or duplicate ANY element):
 1. Chosen Topic: 1 clear line locked onto "{topic}".
 2. Clickable Title: short, clear title containing the main topic keyword.
 3. 3-Second Hook: 1 punchy sentence stating the topic + strongest [VISUAL] cue right away.
 4. Script & Matching Visuals (6-SECOND PACING):
-   - Exactly 5 UNIQUE items counted down #5 -> #1 (save the most surprising/impressive for #1).
+   - Exactly 5 UNIQUE real items counted down #5 -> #1 (save the most surprising/impressive for #1).
    - Every item stays on screen 6 seconds with a brand-new HD visual & camera action!
    - Each item MUST have:
      * `name`: crisp 1-4 words (easy for a child to read)
-     * `fact`: short 5-10 word accurate educational fact (zero fluff, never repeated)
+     * `canonical_name`: exact Wikipedia/official name of that exact place/species/object
+     * `must_match_terms`: 1-2 exact words proving a clip/photo is truly this item
+     * `forbidden_terms`: optional list of trap words to reject
+     * `fact`: short 5-10 word TRUE educational fact about that exact item (zero fluff, never repeated)
      * `visual_cue`: exact `[VISUAL / B-ROLL]` subject to show on screen
      * `on_screen_text`: 2-4 bold highlight words
      * `sfx_cue`: subtle sound effect cue (`whoosh`, `chime`, `boom`, `splash`, `wind`, etc.)
-     * `search_queries`: 3 concrete real-world search queries so NASA/Wikimedia/Pixabay/Pexels return ultra-sharp HD video clips
+     * `search_queries`: 3 exact search queries ALL containing `canonical_name`
 5. Ending & Comment Prompt:
    - `ending_takeaway`: 1 short sentence main takeaway written so it loops smoothly back into `hook_3s`!
    - `comment_question`: 1 easy question to spark comments.
@@ -570,11 +581,14 @@ Return ONLY valid JSON (no markdown fences, no commentary):
   "items": [
     {{
       "rank": 5,
-      "name": "Unique Short Name",
-      "fact": "Short 5-10 word educational fact about it",
-      "visual_cue": "Exact [VISUAL / B-ROLL] action matching this item",
-      "on_screen_text": "2-4 WORD HIGHLIGHT",
-      "search_queries": ["specific subject video", "specific subject closeup", "broader subject"],
+      "name": "Bora Bora",
+      "canonical_name": "Bora Bora",
+      "must_match_terms": ["Bora Bora"],
+      "forbidden_terms": [],
+      "fact": "Volcanic island surrounded by a turquoise barrier reef",
+      "visual_cue": "Aerial view of Bora Bora lagoon and Mount Otemanu",
+      "on_screen_text": "TURQUOISE LAGOON",
+      "search_queries": ["Bora Bora", "Bora Bora lagoon", "Bora Bora Mount Otemanu"],
       "sfx_cue": "whoosh"
     }}
   ]
@@ -592,7 +606,8 @@ Return ONLY valid JSON (no markdown fences, no commentary):
                     ),
                 )
                 data = _parse_json_object(resp.text or "")
-                return _normalize_listicle(data, topic)
+                normalized = _normalize_listicle(data, topic)
+                return _verify_listicle_with_gemini(normalized, topic, client, model_name)
             except Exception as exc:
                 err_str = str(exc)
                 last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
@@ -601,6 +616,55 @@ Return ONLY valid JSON (no markdown fences, no commentary):
                     break
 
     raise RuntimeError(f"Listicle generation failed: {last_err}")
+
+
+def _verify_listicle_with_gemini(
+    listicle: dict[str, Any],
+    topic: str,
+    client: Any,
+    model_name: str,
+) -> dict[str, Any]:
+    """Quick second-pass fact/context audit to replace any off-topic item or wrong name before media search."""
+    from google.genai import types
+
+    compact_items = [
+        {
+            "rank": i["rank"],
+            "name": i["name"],
+            "canonical_name": i.get("canonical_name", i["name"]),
+            "fact": i["fact"],
+            "search_queries": i["search_queries"],
+        }
+        for i in listicle["items"]
+    ]
+    audit_prompt = f"""Audit this Top-5 listicle STRICTLY for topic accuracy and exactness.
+Topic: "{topic}"
+Items: {json.dumps(compact_items, ensure_ascii=False)}
+
+Check every single item:
+1. Does `name` literally belong to "{topic}"? (If NO, replace it with a real famous iconic item that 100% belongs.)
+2. Is `canonical_name` the exact Wikipedia article name for that real place/animal/object?
+3. Is `fact` strictly true for that exact named item?
+4. Do ALL `search_queries` include `canonical_name` (zero generic filler queries)?
+
+Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schema (include `must_match_terms`, `forbidden_terms`, `visual_cue`, `on_screen_text`, `sfx_cue`, `search_queries`). If everything is already accurate, return {{"ok": true, "items": []}}."""
+    try:
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=audit_prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        verdict = _parse_json_object(resp.text or "")
+        revised = verdict.get("items") or []
+        if isinstance(revised, list) and len(revised) >= 3:
+            merged = {**listicle, "items": revised}
+            checked = _normalize_listicle(merged, topic)
+            log(f"  [audit] revised listicle to stay 100% on topic '{topic}'")
+            return checked
+        log(f"  [audit] all {len(listicle['items'])} items verified on-topic for '{topic}'")
+    except Exception as exc:
+        log(f"  [audit] skipped secondary check ({str(exc)[:80]})")
+    return listicle
 
 
 def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
@@ -613,26 +677,48 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
         if not name or not name_key or name_key in seen_names:
             continue
         seen_names.add(name_key)
+        canonical_name = re.sub(r"\s+", " ", str(raw.get("canonical_name") or name)).strip()[:52]
         fact = re.sub(r"\s+", " ", str(raw.get("fact") or "")).strip()[:76]
-        visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or name)).strip()[:100]
+        visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or canonical_name)).strip()[:100]
         on_screen_text = re.sub(r"\s+", " ", str(raw.get("on_screen_text") or name)).strip()[:36]
-        queries = [
-            re.sub(r"\s+", " ", str(q or "")).strip()[:80]
-            for q in (raw.get("search_queries") or [])
-            if str(q or "").strip()
-        ]
-        if not queries:
-            queries = [name, visual_cue, f"{name} {topic}"]
-        elif name.lower() not in queries[0].lower():
-            queries.append(name)
+
+        raw_must = raw.get("must_match_terms")
+        if isinstance(raw_must, list):
+            must_match_terms = [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_must if str(x).strip()][:3]
+        else:
+            must_match_terms = []
+
+        raw_forbid = raw.get("forbidden_terms")
+        if isinstance(raw_forbid, list):
+            forbidden_terms = [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_forbid if str(x).strip()][:4]
+        else:
+            forbidden_terms = []
+
+        # Keep queries STRICTLY anchored to the exact name/canonical_name — NEVER broad topic fallbacks!
+        primary_lower = canonical_name.lower()
+        name_lower = name.lower()
+        base_name_lower = name.split(",", 1)[0].strip().lower()
+        anchored_queries: list[str] = [canonical_name, name]
+        for q in (raw.get("search_queries") or []):
+            qc = re.sub(r"\s+", " ", str(q or "")).strip()[:80]
+            if not qc:
+                continue
+            ql = qc.lower()
+            if primary_lower in ql or name_lower in ql or (len(base_name_lower) >= 4 and base_name_lower in ql):
+                anchored_queries.append(qc)
+        deduped_queries = list(dict.fromkeys(q for q in anchored_queries if q))[:4]
+
         items_out.append(
             {
                 "rank": int(raw.get("rank") or (5 - idx)),
                 "name": name,
+                "canonical_name": canonical_name,
+                "must_match_terms": must_match_terms,
+                "forbidden_terms": forbidden_terms,
                 "fact": fact,
                 "visual_cue": visual_cue,
                 "on_screen_text": on_screen_text,
-                "search_queries": list(dict.fromkeys(queries))[:4],
+                "search_queries": deduped_queries,
                 "sfx_cue": re.sub(r"\s+", " ", str(raw.get("sfx_cue") or "whoosh")).strip()[:32],
             }
         )
@@ -1267,6 +1353,53 @@ def _build_description(script: dict[str, Any], chapter_times: list[tuple[float, 
     return "\n".join(parts).strip()
 
 
+WAT_TZ = timezone(timedelta(hours=1), name="WAT")  # Africa/Lagos (UTC+1, no DST)
+
+
+def _compute_publish_at_utc(
+    publish_at_hour_wat: int | None = None,
+    publish_delay_minutes: int = 60,
+    now_utc: datetime | None = None,
+) -> str:
+    """Compute an RFC 3339 UTC timestamp for YouTube `status.publishAt`.
+
+    - If `publish_at_hour_wat` (0-23) is set, targets that hour today in Africa/Lagos (UTC+1).
+      If GitHub Actions starts late and that slot is < 5 minutes away (or already past),
+      automatically pushes `publishAt` forward to `now + max(10, publish_delay_minutes or 60)`
+      minutes so YouTube never rejects it as being in the past.
+    - Otherwise, if `publish_delay_minutes > 0`, schedules `now + publish_delay_minutes`.
+    - Otherwise returns "" (upload as unscheduled private video).
+    """
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    min_lead = timedelta(minutes=5)
+
+    if publish_at_hour_wat is not None:
+        if not (0 <= publish_at_hour_wat <= 23):
+            raise ValueError(f"publish_at_hour_wat must be 0..23, got {publish_at_hour_wat}")
+        now_wat = now.astimezone(WAT_TZ)
+        target_wat = now_wat.replace(hour=publish_at_hour_wat, minute=0, second=0, microsecond=0)
+        target_utc = target_wat.astimezone(timezone.utc)
+        if target_utc < now + min_lead:
+            fallback_min = max(10, publish_delay_minutes if publish_delay_minutes > 0 else 60)
+            target_utc = now + timedelta(minutes=fallback_min)
+    elif publish_delay_minutes > 0:
+        target_utc = now + timedelta(minutes=publish_delay_minutes)
+    else:
+        return ""
+
+    if target_utc.second > 0 or target_utc.microsecond > 0:
+        target_utc = (target_utc + timedelta(minutes=1)).replace(second=0, microsecond=0)
+    return target_utc.strftime("%Y-%m-%dT%H:%M:00Z")
+
+
+def _format_publish_label(publish_at_utc: str) -> str:
+    if not publish_at_utc:
+        return "private (unscheduled)"
+    dt_utc = datetime.strptime(publish_at_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    dt_wat = dt_utc.astimezone(WAT_TZ)
+    return f"{dt_wat.strftime('%Y-%m-%d %H:%M')} WAT ({publish_at_utc})"
+
+
 def upload_to_youtube(
     video_path: Path,
     title: str,
@@ -1274,6 +1407,7 @@ def upload_to_youtube(
     tags: list[str],
     token_json_str: str,
     notify_subscribers: bool = False,
+    publish_at_utc: str = "",
 ) -> dict[str, Any]:
     from google.auth.transport.requests import Request as GoogleRequest
     from google.oauth2.credentials import Credentials
@@ -1288,6 +1422,13 @@ def upload_to_youtube(
         creds.refresh(GoogleRequest())
 
     youtube = build("youtube", "v3", credentials=creds)
+    status_body: dict[str, Any] = {
+        "privacyStatus": "private",
+        "selfDeclaredMadeForKids": False,
+    }
+    if publish_at_utc:
+        status_body["publishAt"] = publish_at_utc
+
     body = {
         "snippet": {
             "title": title[:95],
@@ -1295,10 +1436,7 @@ def upload_to_youtube(
             "tags": [t.lstrip("#") for t in tags[:10]],
             "categoryId": "27",
         },
-        "status": {
-            "privacyStatus": "private",
-            "selfDeclaredMadeForKids": False,
-        },
+        "status": status_body,
     }
     media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True, mimetype="video/mp4")
     req = youtube.videos().insert(
@@ -1310,7 +1448,14 @@ def upload_to_youtube(
     resp = None
     while resp is None:
         _, resp = req.next_chunk()
-    return {"id": resp.get("id"), "url": f"https://youtu.be/{resp.get('id')}", "privacyStatus": "private"}
+    result: dict[str, Any] = {
+        "id": resp.get("id"),
+        "url": f"https://youtu.be/{resp.get('id')}",
+        "privacyStatus": "private",
+    }
+    if publish_at_utc:
+        result["publishAt"] = publish_at_utc
+    return result
 
 
 def run_visual_short_pipeline(
@@ -1322,6 +1467,8 @@ def run_visual_short_pipeline(
     test_offline: bool,
     bgm_arg: str = "auto",
     history_path: Path = DEFAULT_HISTORY_PATH,
+    publish_at_hour_wat: int | None = None,
+    publish_delay_minutes: int = 60,
 ) -> dict[str, Any]:
     """Build a unique visual Top-5 Countdown Short (6s pacing, real clip audio + ducked BGM + Wikimedia SFX)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1366,17 +1513,44 @@ def run_visual_short_pipeline(
         for idx, item in enumerate(items, start=1):
             media: dict[str, Any] | None = None
             if not test_offline:
+                alt_names = [item["canonical_name"]] if item.get("canonical_name") and item["canonical_name"] != item["name"] else []
                 media = fetch_best_visual_media(
                     item["search_queries"],
                     media_dir,
                     used_urls=used_urls,
                     pixabay_api_key=pixabay_key,
                     pexels_api_key=pexels_key,
+                    required_subject=item["name"],
+                    alternate_names=alt_names,
+                    must_match_terms=item.get("must_match_terms"),
+                    forbidden_terms=item.get("forbidden_terms"),
+                    topic_context=listicle["chosen_topic"],
                 )
             if not media:
                 media = _generate_fallback_backdrop(media_dir / f"item_bg_{idx:02d}.png", width, height, idx)
-            log(f"  Item #{item['rank']} '{item['name']}': {media['source']}:{media['media_type']}")
+                log(f"  Item #{item['rank']} '{item['name']}': fallback_bg (no exact-match video or image passed gate)")
+            else:
+                log(
+                    f"  Item #{item['rank']} '{item['name']}': {media['source']}:{media['media_type']} "
+                    f"| score={media.get('relevance_score', 0):.2f} | rejected={media.get('rejected_off_topic', 0)} "
+                    f"| title='{str(media.get('title') or '')[:55]}'"
+                )
+            item["matched_media"] = {
+                "source": media.get("source", ""),
+                "media_type": media.get("media_type", ""),
+                "title": str(media.get("title") or "")[:90],
+                "score": media.get("relevance_score", 0),
+                "match_reason": media.get("match_reason", ""),
+                "rejected_off_topic": media.get("rejected_off_topic", 0),
+            }
             item_media_list.append(media)
+
+        # Update saved blueprint with the exact verified media match per item
+        (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
+
+        real_media = [m for m in item_media_list if m.get("source") != "fallback_bg"]
+        intro_bg = next((m for m in reversed(item_media_list) if m.get("source") != "fallback_bg"), item_media_list[-1])
+        outro_bg = real_media[0] if real_media else item_media_list[0]
 
         intro_dur = 2.0 if test_offline else LISTICLE_INTRO_SEC
         item_dur = 2.8 if test_offline else LISTICLE_ITEM_SEC
@@ -1395,7 +1569,7 @@ def run_visual_short_pipeline(
             total_items=len(items),
         )
         intro_mp4 = work_dir / "card_00_intro.mp4"
-        intro_has_audio = _render_listicle_visual_card(item_media_list[-1], intro_ass, "intro", intro_dur, intro_mp4, width, height, 0)
+        intro_has_audio = _render_listicle_visual_card(intro_bg, intro_ass, "intro", intro_dur, intro_mp4, width, height, 0)
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
         segments.append(intro_mp4)
@@ -1442,7 +1616,7 @@ def run_visual_short_pipeline(
             subline=listicle["comment_question"],
         )
         outro_mp4 = work_dir / "card_99_outro.mp4"
-        outro_has_audio = _render_listicle_visual_card(item_media_list[0], outro_ass, "outro", outro_dur, outro_mp4, width, height, 99)
+        outro_has_audio = _render_listicle_visual_card(outro_bg, outro_ass, "outro", outro_dur, outro_mp4, width, height, 99)
         if outro_has_audio:
             audio_windows.append((cursor, cursor + outro_dur))
         segments.append(outro_mp4)
@@ -1486,8 +1660,13 @@ def run_visual_short_pipeline(
             f"Hashtags: {' '.join(listicle['hashtags'])}",
         ])
         description = "\n".join(lines).strip()
+        publish_at_utc = _compute_publish_at_utc(publish_at_hour_wat, publish_delay_minutes)
+        publish_label = _format_publish_label(publish_at_utc)
         (out_dir / "metadata.txt").write_text(
-            f"TITLE: {listicle['video_title']}\nBGM: {bgm_path.name if bgm_path else 'synth'}\n\nDESCRIPTION:\n{description}\n",
+            f"TITLE: {listicle['video_title']}\n"
+            f"BGM: {bgm_path.name if bgm_path else 'synth'}\n"
+            f"SCHEDULED PUBLISH: {publish_label}\n\n"
+            f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
         )
 
@@ -1501,7 +1680,7 @@ def run_visual_short_pipeline(
             _save_history(history_path, history)
 
         if skip_upload or test_offline:
-            log("Skipping YouTube upload (--skip-upload / --test-offline).")
+            log(f"Skipping YouTube upload (--skip-upload / --test-offline). Planned publish: {publish_label}")
             return {
                 "status": "rendered",
                 "mode": "visual_listicle",
@@ -1511,6 +1690,7 @@ def run_visual_short_pipeline(
                 "bgm": bgm_path.name if bgm_path else "synth",
                 "clips_with_real_audio": len(audio_windows),
                 "duration_sec": round(cursor, 2),
+                "planned_publish_at": publish_at_utc,
                 "sync": sync_check,
             }
 
@@ -1519,7 +1699,7 @@ def run_visual_short_pipeline(
             raise RuntimeError(
                 "YOUTUBE_TOKEN_JSON is missing in GitHub Secrets. Add it or run with skip_upload=true."
             )
-        log(f"Uploading '{listicle['video_title']}' to YouTube (privacyStatus='private')...")
+        log(f"Uploading '{listicle['video_title']}' to YouTube -> scheduled for {publish_label}...")
         upload = upload_to_youtube(
             final_mp4,
             listicle["video_title"],
@@ -1527,6 +1707,7 @@ def run_visual_short_pipeline(
             listicle["hashtags"],
             token,
             notify_subscribers=notify_subscribers,
+            publish_at_utc=publish_at_utc,
         )
         log(f"Uploaded cleanly: {upload}")
         return {"status": "uploaded", "mode": "visual_listicle", "upload": upload, "sync": sync_check}
@@ -1542,6 +1723,8 @@ def run_pipeline(
     test_offline: bool,
     bgm_arg: str = "auto",
     history_path: Path = DEFAULT_HISTORY_PATH,
+    publish_at_hour_wat: int | None = None,
+    publish_delay_minutes: int = 60,
 ) -> dict[str, Any]:
     if video_format == "short":
         return run_visual_short_pipeline(
@@ -1553,6 +1736,8 @@ def run_pipeline(
             test_offline=test_offline,
             bgm_arg=bgm_arg,
             history_path=history_path,
+            publish_at_hour_wat=publish_at_hour_wat,
+            publish_delay_minutes=publish_delay_minutes,
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1635,14 +1820,21 @@ def run_pipeline(
                 media: dict[str, Any] | None = None
                 if not test_offline:
                     media = fetch_best_visual_media(
-                        [sc["visual_cue"], script["chosen_topic"]],
+                        [sc["visual_cue"]],
                         media_dir,
                         used_urls=used_urls,
                         pixabay_api_key=pixabay_key,
                         pexels_api_key=pexels_key,
+                        required_subject=sc["visual_cue"],
+                        topic_context=script["chosen_topic"],
                     )
                 if not media:
                     media = _generate_fallback_backdrop(media_dir / f"bg_{scene_idx:03d}.png", width, height, scene_idx)
+                else:
+                    log(
+                        f"    -> media match: {media['source']}:{media['media_type']} "
+                        f"score={media.get('relevance_score', 0):.2f} '{str(media.get('title') or '')[:50]}'"
+                    )
 
                 sfx_path: Path | None = None
                 if test_offline:
@@ -1682,9 +1874,12 @@ def run_pipeline(
         _create_thumbnail(out_dir / "thumbnail.png", script["thumbnail_idea"]["words"], final_mp4)
 
         description = _build_description(script, chapter_times)
+        publish_at_utc = _compute_publish_at_utc(publish_at_hour_wat, publish_delay_minutes)
+        publish_label = _format_publish_label(publish_at_utc)
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {script['video_title']}\n"
-            f"THUMBNAIL IDEA: {script['thumbnail_idea']['visual']} | WORDS: {script['thumbnail_idea']['words']}\n\n"
+            f"THUMBNAIL IDEA: {script['thumbnail_idea']['visual']} | WORDS: {script['thumbnail_idea']['words']}\n"
+            f"SCHEDULED PUBLISH: {publish_label}\n\n"
             f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
         )
@@ -1696,15 +1891,21 @@ def run_pipeline(
             _save_history(history_path, history)
 
         if skip_upload or test_offline:
-            log("Skipping YouTube upload (--skip-upload / --test-offline).")
-            return {"status": "rendered", "topic": script["chosen_topic"], "video": str(final_mp4), "sync": sync_check}
+            log(f"Skipping YouTube upload (--skip-upload / --test-offline). Planned publish: {publish_label}")
+            return {
+                "status": "rendered",
+                "topic": script["chosen_topic"],
+                "video": str(final_mp4),
+                "planned_publish_at": publish_at_utc,
+                "sync": sync_check,
+            }
 
         token = os.getenv("YOUTUBE_TOKEN_JSON", "").strip()
         if not token:
             raise RuntimeError(
                 "YOUTUBE_TOKEN_JSON is missing in GitHub Secrets. Add it or run with skip_upload=true."
             )
-        log(f"Uploading '{script['video_title']}' to YouTube (privacyStatus='private')...")
+        log(f"Uploading '{script['video_title']}' to YouTube -> scheduled for {publish_label}...")
         upload = upload_to_youtube(
             final_mp4,
             script["video_title"],
@@ -1712,6 +1913,7 @@ def run_pipeline(
             script["hashtags"],
             token,
             notify_subscribers=notify_subscribers,
+            publish_at_utc=publish_at_utc,
         )
         log(f"Uploaded cleanly: {upload}")
         return {"status": "uploaded", "upload": upload, "sync": sync_check}
@@ -1727,6 +1929,18 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-upload", action="store_true")
     parser.add_argument("--notify-subscribers", default="false")
+    parser.add_argument(
+        "--publish-at-hour-wat",
+        type=int,
+        default=None,
+        help="Target YouTube publish hour (0-23) in Africa/Lagos (WAT, UTC+1)",
+    )
+    parser.add_argument(
+        "--publish-delay-minutes",
+        type=int,
+        default=60,
+        help="Minutes ahead to schedule publishAt when no target hour is set (0 = private unscheduled)",
+    )
     parser.add_argument("--test-offline", action="store_true")
     args = parser.parse_args()
 
@@ -1741,6 +1955,8 @@ def main() -> None:
         test_offline=args.test_offline,
         bgm_arg=args.bgm.strip(),
         history_path=Path(args.history),
+        publish_at_hour_wat=args.publish_at_hour_wat,
+        publish_delay_minutes=args.publish_delay_minutes,
     )
     print(json.dumps(result, indent=2))
 

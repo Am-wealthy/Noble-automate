@@ -27,6 +27,16 @@ on:
           - "3"
           - "4"
         default: auto
+      publish_delay_minutes:
+        description: "Manual runs: minutes ahead to schedule YouTube publish (0 = private draft)"
+        required: false
+        type: choice
+        options:
+          - "60"
+          - "30"
+          - "120"
+          - "0"
+        default: "60"
       notify_subscribers:
         description: "Notify subscribers on upload"
         required: false
@@ -46,8 +56,12 @@ on:
         type: boolean
         default: false
   schedule:
-    # 06:00 Africa/Lagos (UTC+1) = 05:00 UTC every day
+    # 06:00 Africa/Lagos (UTC+1) -> YouTube schedules publish for 07:00 AM WAT (06:00 UTC)
     - cron: "0 5 * * *"
+    # 12:00 Africa/Lagos (UTC+1) -> YouTube schedules publish for 01:00 PM WAT (12:00 UTC)
+    - cron: "0 11 * * *"
+    # 16:00 Africa/Lagos (UTC+1) -> YouTube schedules publish for 05:00 PM WAT (16:00 UTC)
+    - cron: "0 15 * * *"
 
 permissions:
   contents: read
@@ -104,6 +118,8 @@ jobs:
           VIDEO_FORMAT: ${{ inputs.format || 'short' }}
           TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
           BGM_TRACK: ${{ inputs.bgm_track || 'auto' }}
+          PUBLISH_DELAY_MINUTES: ${{ inputs.publish_delay_minutes || '60' }}
+          SCHEDULE_CRON: ${{ github.event.schedule || '' }}
           NOTIFY_SUBSCRIBERS: ${{ inputs.notify_subscribers || 'false' }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
           SKIP_UPLOAD: ${{ inputs.skip_upload && 'true' || 'false' }}
@@ -121,6 +137,26 @@ jobs:
           fi
 
           ARGS=(--format "$VIDEO_FORMAT" --bgm "$BGM_TRACK" --history output_history/history.json --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
+
+          case "${SCHEDULE_CRON:-}" in
+            "0 5 * * *")
+              echo "Schedule slot: 06:00 AM WAT upload -> 07:00 AM WAT YouTube publish"
+              ARGS+=(--publish-at-hour-wat 7 --publish-delay-minutes 60)
+              ;;
+            "0 11 * * *")
+              echo "Schedule slot: 12:00 PM WAT upload -> 01:00 PM WAT YouTube publish"
+              ARGS+=(--publish-at-hour-wat 13 --publish-delay-minutes 60)
+              ;;
+            "0 15 * * *")
+              echo "Schedule slot: 04:00 PM WAT upload -> 05:00 PM WAT YouTube publish"
+              ARGS+=(--publish-at-hour-wat 17 --publish-delay-minutes 60)
+              ;;
+            *)
+              echo "Manual run: scheduling YouTube publish +${PUBLISH_DELAY_MINUTES}m (0 = private draft)"
+              ARGS+=(--publish-delay-minutes "$PUBLISH_DELAY_MINUTES")
+              ;;
+          esac
+
           if [ -n "$TOPIC_OVERRIDE" ]; then
             ARGS+=(--topic "$TOPIC_OVERRIDE")
           fi
