@@ -131,7 +131,7 @@ FPS = 30
 XFADE_COMP_SEC = 0.0  # concat pipeline keeps exact scene-locked audio duration
 
 LISTICLE_INTRO_SEC = 3.0   # exact 3-second hook intro
-LISTICLE_ITEM_SEC = 4.0    # exact 4-second fast visual pacing per item
+LISTICLE_ITEM_SEC = 6.0    # hold each item visual for 6 seconds before switching to the next
 LISTICLE_OUTRO_SEC = 3.2   # looping takeaway + comment prompt + FOLLOW FOR MORE
 DEFAULT_HISTORY_PATH = REPO_ROOT / "output_history" / "history.json"
 
@@ -522,7 +522,7 @@ def generate_visual_listicle_with_gemini(
     api_key: str,
     avoid_items: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Generate a unique visual Top-5 Countdown Short following every rule (zero duplication, 4s pacing, looping ending)."""
+    """Generate a unique visual Top-5 Countdown Short following every rule (zero duplication, 6s pacing, looping ending)."""
     from google import genai
     from google.genai import types
 
@@ -536,15 +536,15 @@ def generate_visual_listicle_with_gemini(
         if avoid_list:
             avoid_block = f"\nNEVER reuse any of these previously featured items: {avoid_list}\n"
 
-    prompt = f"""Create ONE completely original visual YouTube Short countdown (NO voiceover clutter, fast 4-second cuts) strictly about: "{topic}"
+    prompt = f"""Create ONE completely original visual YouTube Short countdown (NO voiceover clutter, smooth 6-second holds per item) strictly about: "{topic}"
 {avoid_block}
 REQUIRED ELEMENTS (do NOT skip or duplicate ANY element):
 1. Chosen Topic: 1 clear line locked onto "{topic}".
 2. Clickable Title: short, clear title containing the main topic keyword.
 3. 3-Second Hook: 1 punchy sentence stating the topic + strongest [VISUAL] cue right away.
-4. Script & Matching Visuals (FAST 4-SECOND PACING):
+4. Script & Matching Visuals (6-SECOND PACING):
    - Exactly 5 UNIQUE items counted down #5 -> #1 (save the most surprising/impressive for #1).
-   - Every item stays on screen 4 seconds with a brand-new HD visual & camera action!
+   - Every item stays on screen 6 seconds with a brand-new HD visual & camera action!
    - Each item MUST have:
      * `name`: crisp 1-4 words (easy for a child to read)
      * `fact`: short 5-10 word accurate educational fact (zero fluff, never repeated)
@@ -1323,7 +1323,7 @@ def run_visual_short_pipeline(
     bgm_arg: str = "auto",
     history_path: Path = DEFAULT_HISTORY_PATH,
 ) -> dict[str, Any]:
-    """Build a unique visual Top-5 Countdown Short (4s pacing, real clip audio + ducked BGM + Wikimedia SFX)."""
+    """Build a unique visual Top-5 Countdown Short (6s pacing, real clip audio + ducked BGM + Wikimedia SFX)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     width, height = 1080, 1920
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -1333,7 +1333,7 @@ def run_visual_short_pipeline(
         topic = _pick_unique_topic("short", history, api_key, test_offline)
 
     bgm_path, bgm_id = _select_short_bgm(topic, bgm_arg, last_bgm_id=history.get("last_bgm_id", ""))
-    log(f"Starting VISUAL SHORT pipeline | topic='{topic}' | size={width}x{height} | pacing=4.0s/item")
+    log(f"Starting VISUAL SHORT pipeline | topic='{topic}' | size={width}x{height} | pacing=6.0s/item")
     log(f"  Selected background music: {bgm_path.name if bgm_path else 'FFmpeg ambient fallback'}")
 
     if test_offline:
@@ -1404,7 +1404,7 @@ def run_visual_short_pipeline(
             sfx_events.append((0.05, Path(intro_sfx["path"])))
         cursor += intro_dur
 
-        # 2. Countdown item cards (#5 -> #1, exact 4s pacing)
+        # 2. Countdown item cards (#5 -> #1, exact 6s pacing)
         for idx, (item, media) in enumerate(zip(items, item_media_list), start=1):
             card_ass = work_dir / f"card_{idx:02d}.ass"
             _write_listicle_ass(
@@ -1469,7 +1469,7 @@ def run_visual_short_pipeline(
             f"Clickable Title: {listicle['video_title']}",
             f"3-Second Hook: {listicle['hook_3s']}",
             "",
-            "Script & Matching Visuals (4s pacing):",
+            "Script & Matching Visuals (6s pacing):",
         ]
         for item in items:
             lines.append(
