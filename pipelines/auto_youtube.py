@@ -314,12 +314,43 @@ def _has_audio_stream(media_path: Path) -> bool:
         return False
 
 
+def _format_editing_script(
+    topic: str,
+    hook_topic_statement: str,
+    hook_question: str,
+    points: list[dict[str, str]],
+) -> str:
+    """Format a video script strictly ready for editing:
+      The Hook: clear topic statement + compelling question/statement.
+      Numbered Countdown: each point split cleanly into [ON-SCREEN VISUAL] (with bold number) & [VOICEOVER].
+    """
+    topic_stmt = re.sub(r"\s+", " ", str(hook_topic_statement or topic)).strip()
+    if topic_stmt and topic_stmt[-1] not in ".!?":
+        topic_stmt += "."
+    hook_q = re.sub(r"\s+", " ", str(hook_question or "")).strip()
+    hook_line = f"{topic_stmt} {hook_q}".strip() if hook_q else topic_stmt
+
+    blocks = [f"The Hook:\n{hook_line}"]
+    for idx, pt in enumerate(points, start=1):
+        num = str(pt.get("number") or idx).strip().lstrip("#")
+        label = re.sub(r"\s+", " ", str(pt.get("title") or "")).strip()
+        visual = re.sub(r"\s+", " ", str(pt.get("visual") or "")).strip()
+        voiceover = re.sub(r"\s+", " ", str(pt.get("voiceover") or "")).strip()
+        header = f"Number {num}: {label}" if label else f"Number {num}:"
+        blocks.append(
+            f"{header}\n"
+            f"[ON-SCREEN VISUAL]: **#{num}** — {visual}\n"
+            f"[VOICEOVER]: {voiceover}"
+        )
+    return "\n\n".join(blocks).strip()
+
+
 def generate_script_with_gemini(
     topic: str,
     video_format: str,
     api_key: str,
 ) -> dict[str, Any]:
-    """Generate a strict-format Long-Form script using Gemini (every required rule, zero duplication)."""
+    """Generate a strict editing-ready Long-Form script using Gemini (The Hook + Numbered [ON-SCREEN VISUAL] & [VOICEOVER])."""
     from google import genai
     from google.genai import types
 
@@ -327,39 +358,43 @@ def generate_script_with_gemini(
         raise RuntimeError("GEMINI_API_KEY is missing. Add it in GitHub Settings -> Secrets and variables -> Actions.")
 
     client = genai.Client(api_key=api_key)
-    prompt = f"""Write ONE completely original Long-Form YouTube documentary script strictly about: "{topic}"
+    prompt = f"""Write ONE completely original Long-Form YouTube script strictly about: "{topic}"
 
-REQUIREMENTS (include EVERY single item, do NOT skip or duplicate anything):
-1. Chosen Topic: lock 100% onto "{topic}" from first word to last — never drift, ramble, or repeat a point.
-2. Clickable Title: short, clear title with the main topic keyword.
-3. Thumbnail Idea (Long-Form): simple high-contrast visual concept + 2-3 bold words.
-4. 5-Second Hook: 1 punchy sentence delivering the title's promise + strongest [VISUAL] cue right away.
-5. Script & Matching Visuals (FAST 4-SECOND PACING):
-   - 5 distinct chapters, 4 short fast scenes per chapter (20 unique scenes total).
-   - Every scene is ~4 seconds: change the visual or camera action every 4 seconds!
-   - Pair EVERY spoken line with an exact concrete `visual_cue` (for NASA/Wikimedia/Pixabay/Pexels video search), crisp 2-5 word `on_screen_text`, and subtle `sfx_music_cue`.
-   - Explain every idea so simply a child can understand it while delivering real value.
-   - Zero fluff, zero filler, zero repeated sentences or visuals.
-6. Use the Curiosity Gap (Open Loops): tease a surprising payoff early so viewers watch to the end.
-7. Ending & Comment Prompt: 1-sentence main takeaway + 1 easy question to boost comments.
-8. Hashtags: 3-5 specific hashtags matching the exact topic.
+STRICT EDITING STRUCTURE (follow this exact order — zero fluff, fast pacing, ready for video editing):
+1. **The Hook**:
+   - `hook_topic_statement`: Start by stating the topic "{topic}" clearly in one short, punchy sentence.
+   - `hook_question`: Immediately follow it with a compelling question or intriguing statement that hooks the viewer and makes them want to watch until the very end.
+2. **Numbered Countdown / Sequence** (`Number 1`, `Number 2`, `Number 3`, `Number 4`, `Number 5` — 5 distinct chapters):
+   - Keep the pacing fast, clear, and well-organized from the first point to the last.
+   - Each numbered chapter has 2-4 crisp scenes (~4 seconds per visual change).
+   - For EVERY point/scene, provide TWO exact editing cues:
+     * `visual_cue` (**[ON-SCREEN VISUAL]**): Specific description of the exact real-world image or video clip needed (searchable on Wikimedia/Pixabay/Pexels/NASA) so the editor pairs it with the bold number popping up on screen (`**#1**`, `**#2**`, ...).
+     * `narration` (**[VOICEOVER]**): Engaging, conversational spoken narration explaining that point clearly and simply.
+3. Also include:
+   - `video_title`: short, clickable title containing the main topic keyword.
+   - `thumbnail_idea`: simple high-contrast visual concept + 2-3 bold words.
+   - `ending_takeaway`: 1-sentence main takeaway.
+   - `comment_question`: 1 easy question to boost comments.
+   - `hashtags`: 3-5 specific hashtags matching the exact topic.
 
 Return ONLY valid JSON (no markdown fences, no commentary):
 {{
   "chosen_topic": "{topic}",
   "video_title": "Short clickable title under 65 chars with main keyword",
   "thumbnail_idea": {{"visual": "High-contrast visual concept", "words": "2-3 BOLD WORDS"}},
-  "hook_5s": "1 punchy sentence delivering the title promise + strongest [VISUAL]",
+  "hook_topic_statement": "1 crisp sentence stating the exact topic clearly.",
+  "hook_question": "1 compelling question or intriguing statement making viewers watch to the end.",
   "ending_takeaway": "1-sentence main takeaway",
   "comment_question": "1 easy question to boost comments",
   "hashtags": ["#TopicTag1", "#TopicTag2", "#TopicTag3"],
   "chapters": [
     {{
-      "chapter_title": "Short Chapter Title",
+      "number": 1,
+      "chapter_title": "Short Point Title",
       "scenes": [
         {{
-          "narration": "Direct, simple spoken sentence (10-16 words for fast ~4s pacing).",
-          "visual_cue": "Exact searchable visual/B-roll subject",
+          "narration": "Engaging, conversational spoken narration (10-16 words for fast pacing).",
+          "visual_cue": "Specific exact image or video clip description needed for this point",
           "on_screen_text": "2-5 WORD HIGHLIGHT",
           "sfx_music_cue": "whoosh or rumble or chime or tick"
         }}
@@ -403,6 +438,7 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
         raw_title = raw_title[:90].strip()
 
     chapters_out: list[dict[str, Any]] = []
+    editing_points: list[dict[str, str]] = []
     for ch_idx, ch in enumerate(data.get("chapters") or [], start=1):
         scenes_out: list[dict[str, str]] = []
         for sc in ch.get("scenes") or []:
@@ -412,16 +448,27 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
             scenes_out.append(
                 {
                     "narration": narration,
-                    "visual_cue": re.sub(r"\s+", " ", str(sc.get("visual_cue") or topic)).strip()[:100],
+                    "visual_cue": re.sub(r"\s+", " ", str(sc.get("visual_cue") or topic)).strip()[:120],
                     "on_screen_text": re.sub(r"\s+", " ", str(sc.get("on_screen_text") or "")).strip()[:40],
                     "sfx_music_cue": re.sub(r"\s+", " ", str(sc.get("sfx_music_cue") or "whoosh")).strip()[:40],
                 }
             )
         if scenes_out:
+            ch_num = int(ch.get("number") or ch_idx)
+            ch_title = re.sub(r"\s+", " ", str(ch.get("chapter_title") or f"Point {ch_num}")).strip()
             chapters_out.append(
                 {
-                    "chapter_title": re.sub(r"\s+", " ", str(ch.get("chapter_title") or f"Part {ch_idx}")).strip(),
+                    "number": ch_num,
+                    "chapter_title": ch_title,
                     "scenes": scenes_out,
+                }
+            )
+            editing_points.append(
+                {
+                    "number": str(ch_num),
+                    "title": ch_title,
+                    "visual": "; ".join(sc["visual_cue"] for sc in scenes_out),
+                    "voiceover": " ".join(sc["narration"] for sc in scenes_out),
                 }
             )
 
@@ -437,14 +484,25 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
     else:
         thumb = {"visual": f"High-contrast hero shot of {topic}", "words": "HOW IT WORKS"}
 
-    hook_val = str(data.get("hook_5s") or data.get("hook") or chapters_out[0]["scenes"][0]["narration"]).strip()
+    hook_topic_stmt = re.sub(
+        r"\s+", " ", str(data.get("hook_topic_statement") or topic)
+    ).strip()
+    hook_question = re.sub(
+        r"\s+", " ", str(data.get("hook_question") or data.get("hook_5s") or data.get("hook") or "")
+    ).strip()
+    combined_hook = f"{hook_topic_stmt.rstrip('.')}." + (f" {hook_question}" if hook_question else "")
+    editing_script = _format_editing_script(topic, hook_topic_stmt, hook_question, editing_points)
+
     return {
         "format": video_format,
         "chosen_topic": str(data.get("chosen_topic") or topic).strip(),
         "video_title": raw_title,
         "thumbnail_idea": thumb,
-        "hook": hook_val,
-        "hook_5s": hook_val,
+        "hook_topic_statement": hook_topic_stmt,
+        "hook_question": hook_question,
+        "hook": combined_hook.strip(),
+        "hook_5s": combined_hook.strip(),
+        "editing_script": editing_script,
         "ending_takeaway": str(data.get("ending_takeaway") or "").strip(),
         "comment_question": str(data.get("comment_question") or "What should we explain next?").strip(),
         "hashtags": _normalize_hashtags(data.get("hashtags"), topic),
@@ -453,36 +511,47 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
 
 
 def _build_offline_test_script(topic: str, video_format: str) -> dict[str, Any]:
-    """Deterministic 2-scene script ONLY used for local --test-offline FFmpeg verification."""
-    return {
-        "format": video_format,
-        "chosen_topic": topic,
-        "video_title": f"{topic[:55]} #Shorts" if video_format == "short" else topic[:65],
-        "thumbnail_idea": {"visual": "Bold rocket engine flame cutaway", "words": "PURE PHYSICS"},
-        "hook": "A rocket leaves Earth by throwing hot gas backward as fast as possible.",
-        "ending_takeaway": "Every push backward creates an equal push upward.",
-        "comment_question": "Which machine should we break down next?",
-        "hashtags": ["#Rockets", "#Science", "#HowItWorks"],
-        "chapters": [
-            {
-                "chapter_title": "How It Works",
-                "scenes": [
-                    {
-                        "narration": "A rocket leaves Earth by throwing hot gas backward as fast as possible.",
-                        "visual_cue": "rocket launch flames",
-                        "on_screen_text": "EQUAL AND OPPOSITE",
-                        "sfx_music_cue": "whoosh",
-                    },
-                    {
-                        "narration": "That massive push downward shoves the entire rocket straight up toward space.",
-                        "visual_cue": "space rocket rising",
-                        "on_screen_text": "THRUST LIFTS OFF",
-                        "sfx_music_cue": "impact",
-                    },
-                ],
-            }
-        ],
-    }
+    """Deterministic 2-point editing-ready script ONLY used for local --test-offline FFmpeg verification."""
+    return _normalize_script(
+        {
+            "chosen_topic": topic,
+            "video_title": f"{topic[:55]} #Shorts" if video_format == "short" else topic[:65],
+            "thumbnail_idea": {"visual": "Bold rocket engine flame cutaway", "words": "PURE PHYSICS"},
+            "hook_topic_statement": f"Today we are breaking down {topic}.",
+            "hook_question": "How does a skyscraper-sized machine actually beat Earth's gravity?",
+            "ending_takeaway": "Every push backward creates an equal push upward.",
+            "comment_question": "Which machine should we break down next?",
+            "hashtags": ["#Rockets", "#Science", "#HowItWorks"],
+            "chapters": [
+                {
+                    "number": 1,
+                    "chapter_title": "Equal and Opposite Push",
+                    "scenes": [
+                        {
+                            "narration": "A rocket leaves Earth by throwing hot gas backward as fast as possible.",
+                            "visual_cue": "Close-up of bright rocket launch engine flames igniting on the pad",
+                            "on_screen_text": "EQUAL AND OPPOSITE",
+                            "sfx_music_cue": "whoosh",
+                        },
+                    ],
+                },
+                {
+                    "number": 2,
+                    "chapter_title": "Thrust Lifts Off",
+                    "scenes": [
+                        {
+                            "narration": "That massive push downward shoves the entire rocket straight up toward space.",
+                            "visual_cue": "Space rocket rising fast through clouds into a blue sky",
+                            "on_screen_text": "THRUST LIFTS OFF",
+                            "sfx_music_cue": "impact",
+                        },
+                    ],
+                },
+            ],
+        },
+        topic,
+        video_format,
+    )
 
 
 def _select_short_bgm(topic: str, bgm_arg: str = "auto", last_bgm_id: str = "") -> tuple[Path | None, str]:
@@ -537,7 +606,7 @@ def generate_visual_listicle_with_gemini(
         if avoid_list:
             avoid_block = f"\nNEVER reuse any of these previously featured items: {avoid_list}\n"
 
-    prompt = f"""Create ONE completely original visual YouTube Short countdown (NO voiceover clutter, exact 30-second pacing: 0:00-0:02 intro, 0:02-0:27 five items x 5s, 0:27-0:30 outro) strictly about: "{topic}"
+    prompt = f"""Create ONE completely original visual YouTube Short countdown (exact 30-second pacing: 0:00-0:02 intro, 0:02-0:27 five items x 5s, 0:27-0:30 outro) strictly about: "{topic}"
 {avoid_block}
 STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
 - EVERY single item MUST literally belong to "{topic}" (e.g., if the topic is places, ONLY real famous geographic places; if animals, ONLY real named animal species; never mix categories or drift off-topic).
@@ -547,36 +616,36 @@ STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
 - Provide `must_match_terms`: 1-2 short identifying keywords from `canonical_name` that MUST appear in a video or photo's title/tags/description to prove it really shows this exact item.
 - Provide `forbidden_terms`: 0-3 homonym trap words to reject if relevant (e.g. for "Monaco" -> ["monaco car", "monaco shirt"]; otherwise []).
 
-REQUIRED ELEMENTS (do NOT skip or duplicate ANY element):
-1. Chosen Topic: 1 clear line locked onto "{topic}".
-2. Clickable Title: short, clear title containing the main topic keyword.
-3. 2-Second Hook: 1 punchy sentence stating the topic + strongest [VISUAL] cue right away.
-4. Script & Matching Visuals (5-SECOND PACING, 0:02-0:27):
-   - Exactly 5 UNIQUE real items counted down #5 -> #1 (save the most surprising/impressive for #1).
-   - Every item stays on screen 5 seconds with a brand-new HD visual & camera action!
-   - Each item MUST have:
+STRICT SCRIPT EDITING ORDER (follow this exact order — fast, clear, well-organized from first point to last):
+1. **The Hook**:
+   - `hook_topic_statement`: Start by stating the topic "{topic}" clearly.
+   - `hook_question`: Immediately follow with a compelling question or intriguing statement that makes viewers watch until the very end.
+2. **Numbered Countdown** (#5 -> #1, 5 unique items, 5 seconds each):
+   - For each numbered point, include:
      * `name`: crisp 1-4 words (easy for a child to read)
      * `canonical_name`: exact Wikipedia/official name of that exact place/species/object
      * `must_match_terms`: 1-2 exact words proving a clip/photo is truly this item
      * `forbidden_terms`: optional list of trap words to reject
-     * `fact`: short 5-10 word TRUE educational fact about that exact item (zero fluff, never repeated)
-     * `visual_cue`: exact `[VISUAL / B-ROLL]` subject to show on screen
+     * `fact`: short 5-10 word TRUE educational fact shown on screen
+     * `visual_cue` (**[ON-SCREEN VISUAL]**): specific description of the exact image or video clip needed for that point (bold number pops up on screen!)
+     * `voiceover` (**[VOICEOVER]**): engaging, conversational spoken narration (1-2 crisp sentences) explaining that point
      * `on_screen_text`: 2-4 bold highlight words
      * `sfx_cue`: subtle sound effect cue (`whoosh`, `chime`, `boom`, `splash`, `wind`, etc.)
      * `search_queries`: 3 exact search queries ALL containing `canonical_name`
-5. Ending & Comment Prompt:
-   - `ending_takeaway`: 1 short sentence main takeaway written so it loops smoothly back into `hook_3s`!
+3. Ending & Comment Prompt:
+   - `ending_takeaway`: 1 short sentence main takeaway written so it loops smoothly back into the hook!
    - `comment_question`: 1 easy question to spark comments.
    - Final screen CTA is always `"FOLLOW FOR MORE"`.
-6. Hashtags: 3-5 specific hashtags matching the exact topic.
+4. Hashtags: 3-5 specific hashtags matching the exact topic.
 
 Return ONLY valid JSON (no markdown fences, no commentary):
 {{
   "chosen_topic": "{topic}",
   "video_title": "Short clickable title under 65 chars with main keyword",
   "intro_title": "2 short bold uppercase lines separated by \\n",
-  "hook_3s": "1 punchy sentence stating the topic + strongest [VISUAL] right away",
-  "ending_takeaway": "1-sentence takeaway that loops smoothly back into hook_3s",
+  "hook_topic_statement": "Here are the {topic.lower()}.",
+  "hook_question": "Wait until you see number one — would you believe it is actually real?",
+  "ending_takeaway": "1-sentence takeaway that loops smoothly back into the hook",
   "comment_question": "1 easy question to spark comments",
   "hashtags": ["#Tag1", "#Tag2", "#Tag3", "#Shorts"],
   "items": [
@@ -587,7 +656,8 @@ Return ONLY valid JSON (no markdown fences, no commentary):
       "must_match_terms": ["Bora Bora"],
       "forbidden_terms": [],
       "fact": "Volcanic island surrounded by a turquoise barrier reef",
-      "visual_cue": "Aerial view of Bora Bora lagoon and Mount Otemanu",
+      "visual_cue": "Aerial drone clip of Bora Bora turquoise lagoon and Mount Otemanu",
+      "voiceover": "Kicking us off at number five is Bora Bora, a volcanic island wrapped inside a glowing turquoise barrier reef.",
       "on_screen_text": "TURQUOISE LAGOON",
       "search_queries": ["Bora Bora", "Bora Bora lagoon", "Bora Bora Mount Otemanu"],
       "sfx_cue": "whoosh"
@@ -634,6 +704,8 @@ def _verify_listicle_with_gemini(
             "name": i["name"],
             "canonical_name": i.get("canonical_name", i["name"]),
             "fact": i["fact"],
+            "visual_cue": i.get("visual_cue", ""),
+            "voiceover": i.get("voiceover", ""),
             "search_queries": i["search_queries"],
         }
         for i in listicle["items"]
@@ -648,7 +720,7 @@ Check every single item:
 3. Is `fact` strictly true for that exact named item?
 4. Do ALL `search_queries` include `canonical_name` (zero generic filler queries)?
 
-Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schema (include `must_match_terms`, `forbidden_terms`, `visual_cue`, `on_screen_text`, `sfx_cue`, `search_queries`). If everything is already accurate, return {{"ok": true, "items": []}}."""
+Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schema (include `must_match_terms`, `forbidden_terms`, `visual_cue`, `voiceover`, `on_screen_text`, `sfx_cue`, `search_queries`). If everything is already accurate, return {{"ok": true, "items": []}}."""
     try:
         resp = client.models.generate_content(
             model=model_name,
@@ -680,8 +752,13 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
         seen_names.add(name_key)
         canonical_name = re.sub(r"\s+", " ", str(raw.get("canonical_name") or name)).strip()[:52]
         fact = re.sub(r"\s+", " ", str(raw.get("fact") or "")).strip()[:76]
-        visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or canonical_name)).strip()[:100]
+        visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or canonical_name)).strip()[:140]
         on_screen_text = re.sub(r"\s+", " ", str(raw.get("on_screen_text") or name)).strip()[:36]
+        voiceover = re.sub(
+            r"\s+",
+            " ",
+            str(raw.get("voiceover") or f"Next up is {name}. {fact}.").strip(),
+        )[:220]
 
         raw_must = raw.get("must_match_terms")
         if isinstance(raw_must, list):
@@ -718,6 +795,7 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
                 "forbidden_terms": forbidden_terms,
                 "fact": fact,
                 "visual_cue": visual_cue,
+                "voiceover": voiceover,
                 "on_screen_text": on_screen_text,
                 "search_queries": deduped_queries,
                 "sfx_cue": re.sub(r"\s+", " ", str(raw.get("sfx_cue") or "whoosh")).strip()[:32],
@@ -752,12 +830,35 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
         else:
             tags.append("#Shorts")
 
-    hook_3s = re.sub(r"\s+", " ", str(data.get("hook_3s") or data.get("hook") or f"Look closely at {topic}.")).strip()
+    hook_topic_stmt = re.sub(
+        r"\s+", " ", str(data.get("hook_topic_statement") or f"Here are the {topic.lower()}.").strip()
+    )
+    hook_question = re.sub(
+        r"\s+",
+        " ",
+        str(data.get("hook_question") or data.get("hook_3s") or data.get("hook") or "Wait until you see number one!").strip(),
+    )
+    hook_3s = f"{hook_topic_stmt.rstrip('.')}. {hook_question}".strip()
     ending_takeaway = re.sub(
         r"\s+",
         " ",
         str(data.get("ending_takeaway") or f"And that is why {topic.lower()} still amazes everyone — just like #5."),
     ).strip()
+
+    editing_script = _format_editing_script(
+        topic,
+        hook_topic_stmt,
+        hook_question,
+        [
+            {
+                "number": str(i["rank"]),
+                "title": i["name"],
+                "visual": i["visual_cue"],
+                "voiceover": i["voiceover"],
+            }
+            for i in items_out
+        ],
+    )
 
     return {
         "format": "short",
@@ -765,7 +866,10 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
         "chosen_topic": str(data.get("chosen_topic") or topic).strip(),
         "video_title": raw_title,
         "intro_title": intro_title,
+        "hook_topic_statement": hook_topic_stmt,
+        "hook_question": hook_question,
         "hook_3s": hook_3s,
+        "editing_script": editing_script,
         "pacing_sec": LISTICLE_ITEM_SEC,
         "ending_takeaway": ending_takeaway,
         "outro_cta": "FOLLOW FOR MORE",
@@ -1569,15 +1673,17 @@ def run_visual_short_pipeline(
 
             items = listicle["items"]
             (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
+            (out_dir / "script.txt").write_text(listicle["editing_script"] + "\n", encoding="utf-8")
             log(f"Listicle ready: '{listicle['video_title']}' ({len(items)} unique items -> FOLLOW FOR MORE)")
 
             if dry_run:
-                log("Dry-run complete — blueprint saved to output/blueprint.json.")
+                log("Dry-run complete — blueprint saved to output/blueprint.json and script.txt.")
                 return {
                     "status": "dry-run",
                     "title": listicle["video_title"],
                     "items": len(items),
                     "bgm": bgm_path.name if bgm_path else "",
+                    "script_file": str(out_dir / "script.txt"),
                 }
 
             media_dir = work_dir / f"media_attempt_{attempt}"
@@ -1760,28 +1866,19 @@ def run_visual_short_pipeline(
         if not sync_check["ok"]:
             raise RuntimeError(f"Audio ended before video! Sync check failed: {sync_check}")
 
-        # Full required metadata blueprint (zero skipped items!)
+        # Full required editing script & metadata (zero skipped sections!)
+        (out_dir / "script.txt").write_text(listicle["editing_script"] + "\n", encoding="utf-8")
         lines = [
             f"Chosen Topic: {listicle['chosen_topic']}",
             f"Clickable Title: {listicle['video_title']}",
-            f"2-Second Hook: {listicle['hook_3s']}",
             "",
-            "Script & Matching Visuals (0:00-0:02 intro, 0:02-0:27 items x 5s, 0:27-0:30 outro):",
-        ]
-        for item in items:
-            lines.append(
-                f"  #{item['rank']} {item['name']} — {item['fact']} "
-                f"[VISUAL / B-ROLL: {item.get('visual_cue', item['name'])}] "
-                f"[ON-SCREEN TEXT: {item.get('on_screen_text', item['name'])}] "
-                f"[SFX / MUSIC: {item.get('sfx_cue', 'whoosh')}]"
-            )
-        lines.extend([
+            listicle["editing_script"],
             "",
             f"Ending Takeaway (loops into hook): {listicle['ending_takeaway']}",
             f"Comment Question: {listicle['comment_question']}",
             f"CTA: {listicle['outro_cta']}",
             f"Hashtags: {' '.join(listicle['hashtags'])}",
-        ])
+        ]
         description = "\n".join(lines).strip()
         publish_at_utc = _compute_publish_at_utc(publish_at_hour_wat, publish_delay_minutes)
         publish_label = _format_publish_label(publish_at_utc)
@@ -1881,12 +1978,13 @@ def run_pipeline(
         script = generate_script_with_gemini(topic, video_format, api_key)
 
     (out_dir / "blueprint.json").write_text(json.dumps(script, indent=2), encoding="utf-8")
+    (out_dir / "script.txt").write_text(script["editing_script"] + "\n", encoding="utf-8")
     total_scenes = sum(len(ch["scenes"]) for ch in script["chapters"])
-    log(f"Script ready: '{script['video_title']}' ({len(script['chapters'])} chapters, {total_scenes} scenes)")
+    log(f"Script ready: '{script['video_title']}' ({len(script['chapters'])} numbered points, {total_scenes} scenes)")
 
     if dry_run:
-        log("Dry-run complete — blueprint saved to output/blueprint.json.")
-        return {"status": "dry-run", "title": script["video_title"], "scenes": total_scenes}
+        log("Dry-run complete — blueprint saved to output/blueprint.json and script.txt.")
+        return {"status": "dry-run", "title": script["video_title"], "scenes": total_scenes, "script_file": str(out_dir / "script.txt")}
 
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
@@ -2003,6 +2101,7 @@ def run_pipeline(
             f"TITLE: {script['video_title']}\n"
             f"THUMBNAIL IDEA: {script['thumbnail_idea']['visual']} | WORDS: {script['thumbnail_idea']['words']}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
+            f"EDITING SCRIPT:\n{script['editing_script']}\n\n"
             f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
         )
