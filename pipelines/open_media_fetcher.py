@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Open Media Fetcher — Wikimedia Commons & NASA (Videos First) + Sound Effects.
+"""Open Media Fetcher — High-Quality Videos First (NASA, Wikimedia, Pixabay, Pexels) + Wikimedia SFX.
 
-Zero API keys required for NASA Image & Video Library and Wikimedia Commons.
-
-Priority order for visual scenes:
-  1. NASA videos (`images-api.nasa.gov/search?media_type=video` -> MP4)
+Priority order for visual scenes (ALL video sources checked before ANY image fallback):
+  1. NASA HD videos (`images-api.nasa.gov/search?media_type=video` -> MP4)
   2. Wikimedia Commons videos (`commons.wikimedia.org/w/api.php`, `filetype:video`)
-  3. NASA images (`images-api.nasa.gov/search?media_type=image`)
-  4. Wikimedia Commons images (`commons.wikimedia.org/w/api.php`, `filetype:bitmap`)
+  3. Pixabay HD videos (`PIXABAY_API_KEY`)
+  4. Pexels HD videos (`PEXELS_API_KEY`)
+  5. NASA high-res images
+  6. Wikimedia Commons high-res images (`width >= 1080` preferred)
+  7. Pixabay high-res images / 3D renders
+  8. Pexels high-res photos
 
 Priority order for sound effects (SFX):
   1. Wikimedia Commons short audio clips (`filetype:audio`, duration <= 15s)
-  2. Optional Freesound API preview MP3 (only when `FREESOUND_API_KEY` is set)
-  3. Local FFmpeg-synthesized WAV fallback (whoosh/impact/chime/tick/rumble)
+  2. NASA audio clips (`media_type=audio`)
+  3. Optional Freesound API preview MP3 (`FREESOUND_API_KEY`)
+  4. Local FFmpeg-synthesized WAV fallback (whoosh/impact/chime/tick/rumble)
 
 CLI test usage:
-    python pipelines/open_media_fetcher.py --query "Apollo 11 rocket launch" --sfx "whoosh" --out output/open_media
+    python pipelines/open_media_fetcher.py --query "snow leopard" --sfx "whoosh" --out output/open_media
 """
 from __future__ import annotations
 
@@ -34,12 +37,14 @@ NASA_SEARCH_URL = "https://images-api.nasa.gov/search"
 WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 PIXABAY_VIDEO_URL = "https://pixabay.com/api/videos/"
 PIXABAY_IMAGE_URL = "https://pixabay.com/api/"
+PEXELS_VIDEO_URL = "https://api.pexels.com/videos/search"
+PEXELS_IMAGE_URL = "https://api.pexels.com/v1/search"
 FREESOUND_SEARCH_URL = "https://freesound.org/apiv2/search/text/"
 
 USER_AGENT = "DocuStreamStudio/1.0 (https://github.com/docustream-studio; open-media-fetcher)"
 REQUEST_TIMEOUT_SEC = 18
-MAX_VIDEO_BYTES = 80 * 1024 * 1024
-MAX_IMAGE_BYTES = 18 * 1024 * 1024
+MAX_VIDEO_BYTES = 120 * 1024 * 1024
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_SFX_DURATION_SEC = 15.0
 
@@ -49,6 +54,10 @@ ALLOWED_HOST_SUFFIXES = (
     "wikipedia.org",
     "pixabay.com",
     "cdn.pixabay.com",
+    "pexels.com",
+    "api.pexels.com",
+    "videos.pexels.com",
+    "images.pexels.com",
     "freesound.org",
     "cdn.freesound.org",
 )
@@ -86,13 +95,13 @@ def _clean_query(query: str) -> str:
 
 
 def _pick_nasa_video_url(asset_items: list[str]) -> str:
-    """Choose the best MP4 rendition from a NASA asset manifest (upgrading http->https)."""
+    """Choose the highest-quality practical MP4 rendition from a NASA manifest (upgrading http->https)."""
     mp4s = [
         norm for u in asset_items if isinstance(u, str) and (norm := _normalize_open_media_url(u)).lower().endswith(".mp4")
     ]
     if not mp4s:
         return ""
-    for tag in ("~medium.mp4", "~small.mp4", "~mobile.mp4", "~preview.mp4"):
+    for tag in ("~large.mp4", "~medium.mp4", "~orig.mp4", "~small.mp4", "~mobile.mp4", "~preview.mp4"):
         for u in mp4s:
             if tag in u.lower():
                 return u
@@ -105,7 +114,7 @@ def _pick_nasa_image_url(asset_items: list[str], fallback_href: str = "") -> str
         for u in asset_items
         if isinstance(u, str) and (norm := _normalize_open_media_url(u)).lower().endswith((".jpg", ".jpeg", ".png"))
     ]
-    for tag in ("~large.", "~medium.", "~orig."):
+    for tag in ("~large.", "~orig.", "~medium."):
         for u in imgs:
             if tag in u.lower():
                 return u
@@ -219,7 +228,7 @@ def search_wikimedia_media(query: str, media_type: str, limit: int = 6) -> list[
                 "gsrsearch": gsrsearch,
                 "prop": "imageinfo",
                 "iiprop": "url|size|mime|extmetadata|duration",
-                "iiurlwidth": "960",
+                "iiurlwidth": "1600",
             },
         )
     except Exception:
@@ -330,14 +339,14 @@ def search_freesound_sfx(query: str, api_key: str, limit: int = 5) -> list[dict[
     return results
 
 
-def _pick_pixabay_video_url(videos_dict: dict[str, Any]) -> str:
-    """Choose best MP4 rendition from Pixabay videos payload (medium/large/small)."""
-    for tier in ("medium", "large", "small", "tiny"):
+def _pick_pixabay_video_url(videos_dict: dict[str, Any]) -> tuple[str, int, int]:
+    """Choose the highest-quality MP4 rendition from Pixabay videos payload (large -> medium -> small)."""
+    for tier in ("large", "medium", "small", "tiny"):
         entry = videos_dict.get(tier) or {}
         url = _normalize_open_media_url(str(entry.get("url") or ""))
         if url:
-            return url
-    return ""
+            return url, int(entry.get("width") or 0), int(entry.get("height") or 0)
+    return "", 0, 0
 
 
 def search_pixabay_media(
@@ -346,7 +355,7 @@ def search_pixabay_media(
     api_key: str,
     limit: int = 6,
 ) -> list[dict[str, Any]]:
-    """Search Pixabay videos or images/3D illustrations (requires PIXABAY_API_KEY)."""
+    """Search Pixabay HD videos or high-res images/3D illustrations (requires PIXABAY_API_KEY)."""
     q = _clean_query(query)
     key = (api_key or "").strip()
     if not q or not key or media_type not in ("video", "image"):
@@ -373,14 +382,16 @@ def search_pixabay_media(
         tags = str(hit.get("tags") or q).strip()
         if media_type == "video":
             videos = hit.get("videos") or {}
-            url = _pick_pixabay_video_url(videos)
+            url, width, height = _pick_pixabay_video_url(videos)
             thumb = _normalize_open_media_url(
-                str((videos.get("medium") or {}).get("thumbnail") or (videos.get("small") or {}).get("thumbnail") or "")
+                str((videos.get("large") or {}).get("thumbnail") or (videos.get("medium") or {}).get("thumbnail") or (videos.get("small") or {}).get("thumbnail") or "")
             )
             dur = float(hit.get("duration") or 0.0)
         else:
             url = _normalize_open_media_url(str(hit.get("largeImageURL") or hit.get("webformatURL") or ""))
             thumb = _normalize_open_media_url(str(hit.get("webformatURL") or url))
+            width = int(hit.get("imageWidth") or 0)
+            height = int(hit.get("imageHeight") or 0)
             dur = 0.0
 
         if not url:
@@ -396,44 +407,155 @@ def search_pixabay_media(
                 "thumbnail_url": thumb or (url if media_type == "image" else ""),
                 "license": "Pixabay License",
                 "duration_sec": round(dur, 2),
+                "width": width,
+                "height": height,
             }
         )
     return results
 
 
+def search_pexels_media(
+    query: str,
+    media_type: str,
+    api_key: str,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Search Pexels HD videos or high-res photos (requires PEXELS_API_KEY)."""
+    q = _clean_query(query)
+    key = (api_key or "").strip()
+    if not q or not key or media_type not in ("video", "image"):
+        return []
+
+    endpoint = PEXELS_VIDEO_URL if media_type == "video" else PEXELS_IMAGE_URL
+    params: dict[str, Any] = {
+        "query": q,
+        "per_page": max(3, min(15, limit)),
+    }
+    try:
+        payload = _http_get_json(endpoint, params=params, headers={"Authorization": key})
+    except Exception:
+        return []
+
+    results: list[dict[str, Any]] = []
+    if media_type == "video":
+        for vid in (payload.get("videos") or [])[:limit]:
+            files = [
+                f
+                for f in (vid.get("video_files") or [])
+                if f.get("file_type") == "video/mp4" and _normalize_open_media_url(str(f.get("link") or ""))
+            ]
+            if not files:
+                continue
+            # Prefer Full HD (1080-1920px wide) without pulling massive raw 4K files
+            files.sort(
+                key=lambda f: (
+                    0 if 1080 <= max(int(f.get("width") or 0), int(f.get("height") or 0)) <= 2000 else 1,
+                    abs(max(int(f.get("width") or 0), int(f.get("height") or 0)) - 1920),
+                )
+            )
+            chosen = files[0]
+            url = _normalize_open_media_url(str(chosen.get("link") or ""))
+            if not url:
+                continue
+            thumb = _normalize_open_media_url(str(vid.get("image") or ""))
+            results.append(
+                {
+                    "id": f"pexels:{vid.get('id') or hashlib.sha1(url.encode()).hexdigest()[:10]}",
+                    "title": f"{q} ({vid.get('id')})",
+                    "description": str(vid.get("url") or "").strip(),
+                    "source": "pexels",
+                    "media_type": "video",
+                    "url": url,
+                    "thumbnail_url": thumb,
+                    "license": "Pexels License",
+                    "duration_sec": round(float(vid.get("duration") or 0.0), 2),
+                    "width": int(chosen.get("width") or 0),
+                    "height": int(chosen.get("height") or 0),
+                }
+            )
+    else:
+        for photo in (payload.get("photos") or [])[:limit]:
+            src = photo.get("src") or {}
+            url = _normalize_open_media_url(
+                str(src.get("large2x") or src.get("original") or src.get("large") or "")
+            )
+            if not url:
+                continue
+            thumb = _normalize_open_media_url(str(src.get("large") or src.get("medium") or url))
+            alt = str(photo.get("alt") or q).strip()
+            results.append(
+                {
+                    "id": f"pexels:{photo.get('id') or hashlib.sha1(url.encode()).hexdigest()[:10]}",
+                    "title": alt or q,
+                    "description": alt,
+                    "source": "pexels",
+                    "media_type": "image",
+                    "url": url,
+                    "thumbnail_url": thumb,
+                    "license": "Pexels License",
+                    "duration_sec": 0.0,
+                    "width": int(photo.get("width") or 0),
+                    "height": int(photo.get("height") or 0),
+                }
+            )
+    return results
+
+
 def rank_visual_results_videos_first(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Enforce strict priority: NASA video -> Wikimedia video -> Pixabay video -> NASA image -> Wikimedia image -> Pixabay image."""
+    """Enforce ALL videos first (NASA -> Wikimedia -> Pixabay -> Pexels), then high-res images."""
     order = {
         ("nasa", "video"): 0,
         ("wikimedia", "video"): 1,
         ("pixabay", "video"): 2,
-        ("nasa", "image"): 3,
-        ("wikimedia", "image"): 4,
-        ("pixabay", "image"): 5,
+        ("pexels", "video"): 3,
+        ("nasa", "image"): 4,
+        ("wikimedia", "image"): 5,
+        ("pixabay", "image"): 6,
+        ("pexels", "image"): 7,
     }
-    return sorted(items, key=lambda x: order.get((x.get("source", ""), x.get("media_type", "")), 9))
+    return sorted(
+        items,
+        key=lambda x: (
+            order.get((x.get("source", ""), x.get("media_type", "")), 9),
+            -(int(x.get("width") or 0) * int(x.get("height") or 0)),
+        ),
+    )
 
 
 def search_open_visual_media(
     query: str,
     limit_per_bucket: int = 4,
     pixabay_api_key: str = "",
+    pexels_api_key: str = "",
 ) -> list[dict[str, Any]]:
-    """Fetch NASA, Wikimedia & optional Pixabay visual media ordered VIDEOS FIRST, then images/3D renders."""
+    """Fetch NASA, Wikimedia, Pixabay & Pexels media ordered ALL VIDEOS FIRST, then high-res images."""
     pixa_key = (pixabay_api_key or os.getenv("PIXABAY_API_KEY", "")).strip()
+    pex_key = (pexels_api_key or os.getenv("PEXELS_API_KEY", "")).strip()
+
     nasa_videos = search_nasa_media(query, "video", limit=limit_per_bucket)
     wiki_videos = search_wikimedia_media(query, "video", limit=limit_per_bucket)
     pixabay_videos = search_pixabay_media(query, "video", pixa_key, limit=limit_per_bucket) if pixa_key else []
+    pexels_videos = search_pexels_media(query, "video", pex_key, limit=limit_per_bucket) if pex_key else []
+
     nasa_images = search_nasa_media(query, "image", limit=limit_per_bucket)
     wiki_images = search_wikimedia_media(query, "image", limit=limit_per_bucket)
     pixabay_images = search_pixabay_media(query, "image", pixa_key, limit=limit_per_bucket) if pixa_key else []
+    pexels_images = search_pexels_media(query, "image", pex_key, limit=limit_per_bucket) if pex_key else []
+
     return rank_visual_results_videos_first(
-        nasa_videos + wiki_videos + pixabay_videos + nasa_images + wiki_images + pixabay_images
+        nasa_videos
+        + wiki_videos
+        + pixabay_videos
+        + pexels_videos
+        + nasa_images
+        + wiki_images
+        + pixabay_images
+        + pexels_images
     )
 
 
 def search_open_sfx(query: str, freesound_api_key: str = "", limit: int = 6) -> list[dict[str, Any]]:
-    """Fetch short SFX clips from Wikimedia Commons and NASA audio first, then optional Freesound."""
+    """Fetch short SFX clips from Wikimedia Commons first, then NASA audio and optional Freesound."""
     items = search_wikimedia_media(query, "audio", limit=limit)
     if len(items) < limit:
         items.extend(search_nasa_media(query, "audio", limit=limit - len(items)))
@@ -471,15 +593,21 @@ def fetch_best_visual_media(
     out_dir: Path,
     used_urls: set[str] | None = None,
     pixabay_api_key: str = "",
+    pexels_api_key: str = "",
 ) -> dict[str, Any] | None:
-    """Download best visual clip: NASA video -> Wikimedia video -> Pixabay video -> NASA image -> Wikimedia image -> Pixabay image/3D."""
+    """Download highest-quality visual: ALL videos first (NASA/Wikimedia/Pixabay/Pexels), then high-res images."""
     used = used_urls if used_urls is not None else set()
     candidates: list[dict[str, Any]] = []
     for raw_q in queries:
         q = _clean_query(raw_q)
         if not q:
             continue
-        found = search_open_visual_media(q, limit_per_bucket=3, pixabay_api_key=pixabay_api_key)
+        found = search_open_visual_media(
+            q,
+            limit_per_bucket=4,
+            pixabay_api_key=pixabay_api_key,
+            pexels_api_key=pexels_api_key,
+        )
         for item in found:
             if item["url"] not in used:
                 candidates.append(item)
@@ -508,7 +636,7 @@ def fetch_best_visual_media(
                 **item,
                 "path": str(dest),
                 "provider": item["source"],
-                "relevance_score": 9.0 if item["media_type"] == "video" else 7.0,
+                "relevance_score": 9.5 if item["media_type"] == "video" else 7.5,
             }
         except Exception:
             continue

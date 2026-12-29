@@ -14,11 +14,17 @@ const NASA_SEARCH_URL = 'https://images-api.nasa.gov/search';
 const WIKIMEDIA_API_URL = 'https://commons.wikimedia.org/w/api.php';
 const PIXABAY_VIDEO_URL = 'https://pixabay.com/api/videos/';
 const PIXABAY_IMAGE_URL = 'https://pixabay.com/api/';
+const PEXELS_VIDEO_URL = 'https://api.pexels.com/videos/search';
+const PEXELS_IMAGE_URL = 'https://api.pexels.com/v1/search';
 const FREESOUND_SEARCH_URL = 'https://freesound.org/apiv2/search/text/';
 const USER_AGENT = 'DocuStreamStudio/1.0 (https://github.com/docustream-studio; open-media-search)';
 const MAX_SFX_DURATION_SEC = 15;
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 12_000): Promise<unknown> {
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs = 12_000,
+  extraHeaders?: Record<string, string>
+): Promise<unknown> {
   if (!isSafeOpenMediaUrl(url)) {
     throw new Error('Blocked unsafe upstream URL');
   }
@@ -29,6 +35,7 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 12_000): Promise<un
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'application/json',
+        ...extraHeaders,
       },
       signal: controller.signal,
     });
@@ -166,7 +173,7 @@ async function searchWikimediaMedia(
     gsrsearch,
     prop: 'imageinfo',
     iiprop: 'url|size|mime|extmetadata|duration',
-    iiurlwidth: '800',
+    iiurlwidth: '1280',
   });
 
   try {
@@ -339,6 +346,115 @@ async function searchPixabayMedia(
   }
 }
 
+interface PexelsVideoPayload {
+  videos?: Array<{
+    id?: number;
+    duration?: number;
+    image?: string;
+    url?: string;
+    video_files?: Array<{
+      file_type?: string;
+      link?: string;
+      width?: number;
+      height?: number;
+    }>;
+  }>;
+}
+
+interface PexelsPhotoPayload {
+  photos?: Array<{
+    id?: number;
+    alt?: string;
+    width?: number;
+    height?: number;
+    src?: {
+      original?: string;
+      large2x?: string;
+      large?: string;
+      medium?: string;
+    };
+  }>;
+}
+
+async function searchPexelsMedia(
+  query: string,
+  mediaType: 'video' | 'image',
+  limit = 4
+): Promise<OpenMediaItem[]> {
+  const key = (process.env.PEXELS_API_KEY || '').trim();
+  if (!key) return [];
+  const params = new URLSearchParams({
+    query,
+    per_page: String(Math.max(3, Math.min(15, limit))),
+  });
+  const endpoint = mediaType === 'video' ? PEXELS_VIDEO_URL : PEXELS_IMAGE_URL;
+  try {
+    if (mediaType === 'video') {
+      const payload = (await fetchJsonWithTimeout(`${endpoint}?${params.toString()}`, 12_000, {
+        Authorization: key,
+      })) as PexelsVideoPayload;
+      return (payload.videos ?? [])
+        .slice(0, limit)
+        .map((vid): OpenMediaItem | null => {
+          const files = (vid.video_files ?? []).filter(
+            (f) => f.file_type === 'video/mp4' && normalizeOpenMediaUrl(f.link || '')
+          );
+          if (files.length === 0) return null;
+          files.sort((a, b) => {
+            const dimA = Math.max(a.width || 0, a.height || 0);
+            const dimB = Math.max(b.width || 0, b.height || 0);
+            const okA = dimA >= 1080 && dimA <= 2000 ? 0 : 1;
+            const okB = dimB >= 1080 && dimB <= 2000 ? 0 : 1;
+            return okA - okB || Math.abs(dimA - 1920) - Math.abs(dimB - 1920);
+          });
+          const chosen = files[0];
+          const url = normalizeOpenMediaUrl(chosen.link || '');
+          if (!url) return null;
+          return {
+            id: `pexels:${vid.id || url.slice(-16)}`,
+            title: `${query} (${vid.id || 'HD'})`,
+            description: String(vid.url || '').trim(),
+            source: 'pexels',
+            mediaType: 'video',
+            url,
+            thumbnailUrl: normalizeOpenMediaUrl(vid.image || ''),
+            license: 'Pexels License',
+            ...(vid.duration ? { durationSec: Math.round(vid.duration * 100) / 100 } : {}),
+            ...(chosen.width ? { width: chosen.width } : {}),
+            ...(chosen.height ? { height: chosen.height } : {}),
+          };
+        })
+        .filter((x): x is OpenMediaItem => x !== null);
+    }
+    const payload = (await fetchJsonWithTimeout(`${endpoint}?${params.toString()}`, 12_000, {
+      Authorization: key,
+    })) as PexelsPhotoPayload;
+    return (payload.photos ?? [])
+      .slice(0, limit)
+      .map((photo): OpenMediaItem | null => {
+        const url = normalizeOpenMediaUrl(
+          photo.src?.large2x || photo.src?.original || photo.src?.large || ''
+        );
+        if (!url) return null;
+        return {
+          id: `pexels:${photo.id || url.slice(-16)}`,
+          title: String(photo.alt || query).trim(),
+          description: String(photo.alt || '').trim(),
+          source: 'pexels',
+          mediaType: 'image',
+          url,
+          thumbnailUrl: normalizeOpenMediaUrl(photo.src?.large || photo.src?.medium || url),
+          license: 'Pexels License',
+          ...(photo.width ? { width: photo.width } : {}),
+          ...(photo.height ? { height: photo.height } : {}),
+        };
+      })
+      .filter((x): x is OpenMediaItem => x !== null);
+  } catch {
+    return [];
+  }
+}
+
 export async function searchOpenMedia(input: {
   query: string;
   kind: 'visual' | 'sfx' | 'all';
@@ -361,16 +477,27 @@ export async function searchOpenMedia(input: {
     };
   }
 
-  const [nasaVideos, wikiVideos, pixabayVideos, nasaImages, wikiImages, pixabayImages, wikiAudio] =
-    await Promise.all([
-      searchNasaMedia(query, 'video', 4),
-      searchWikimediaMedia(query, 'video', 4),
-      searchPixabayMedia(query, 'video', 4),
-      searchNasaMedia(query, 'image', 4),
-      searchWikimediaMedia(query, 'image', 4),
-      searchPixabayMedia(query, 'image', 4),
-      input.kind === 'all' ? searchWikimediaMedia(query, 'audio', 4) : Promise.resolve([]),
-    ]);
+  const [
+    nasaVideos,
+    wikiVideos,
+    pixabayVideos,
+    pexelsVideos,
+    nasaImages,
+    wikiImages,
+    pixabayImages,
+    pexelsImages,
+    wikiAudio,
+  ] = await Promise.all([
+    searchNasaMedia(query, 'video', 4),
+    searchWikimediaMedia(query, 'video', 4),
+    searchPixabayMedia(query, 'video', 4),
+    searchPexelsMedia(query, 'video', 4),
+    searchNasaMedia(query, 'image', 4),
+    searchWikimediaMedia(query, 'image', 4),
+    searchPixabayMedia(query, 'image', 4),
+    searchPexelsMedia(query, 'image', 4),
+    input.kind === 'all' ? searchWikimediaMedia(query, 'audio', 4) : Promise.resolve([]),
+  ]);
 
   return {
     query,
@@ -379,9 +506,11 @@ export async function searchOpenMedia(input: {
       ...nasaVideos,
       ...wikiVideos,
       ...pixabayVideos,
+      ...pexelsVideos,
       ...nasaImages,
       ...wikiImages,
       ...pixabayImages,
+      ...pexelsImages,
       ...wikiAudio,
     ]),
   };

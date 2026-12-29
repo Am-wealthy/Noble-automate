@@ -29,10 +29,11 @@ test('normalizeOpenMediaUrl upgrades allowed http:// NASA/Wikimedia URLs to http
   assert.equal(normalizeOpenMediaUrl('javascript:alert(1)'), '');
 });
 
-test('isSafeOpenMediaUrl allows NASA, Wikimedia, Pixabay, and Freesound HTTPS hosts only', () => {
-  assert.equal(isSafeOpenMediaUrl('https://images-assets.nasa.gov/video/a/a~medium.mp4'), true);
+test('isSafeOpenMediaUrl allows NASA, Wikimedia, Pixabay, Pexels, and Freesound HTTPS hosts only', () => {
+  assert.equal(isSafeOpenMediaUrl('https://images-assets.nasa.gov/video/a/a~large.mp4'), true);
   assert.equal(isSafeOpenMediaUrl('https://upload.wikimedia.org/wikipedia/commons/a/a.webm'), true);
   assert.equal(isSafeOpenMediaUrl('https://cdn.pixabay.com/video/2024/01/clip.mp4'), true);
+  assert.equal(isSafeOpenMediaUrl('https://videos.pexels.com/video-files/123/hd.mp4'), true);
   assert.equal(isSafeOpenMediaUrl('https://cdn.freesound.org/previews/1/1-hq.mp3'), true);
   assert.equal(isSafeOpenMediaUrl('http://images-assets.nasa.gov/video/a/a~medium.mp4'), false);
   assert.equal(isSafeOpenMediaUrl('https://evil.example.com/clip.mp4'), false);
@@ -121,39 +122,61 @@ test('rankOpenMediaVideosFirst enforces NASA video -> Wikimedia video -> Pixabay
       thumbnailUrl: '',
       license: 'None',
     },
+    {
+      id: 'pxv',
+      title: 'Pexels HD vid',
+      description: '',
+      source: 'pexels',
+      mediaType: 'video',
+      url: 'https://videos.pexels.com/video-files/999/clip.mp4',
+      thumbnailUrl: '',
+      license: 'Pexels License',
+    },
+    {
+      id: 'pxi',
+      title: 'Pexels photo',
+      description: '',
+      source: 'pexels',
+      mediaType: 'image',
+      url: 'https://images.pexels.com/photos/999/photo.jpeg',
+      thumbnailUrl: '',
+      license: 'Pexels License',
+    },
   ];
 
   const ranked = rankOpenMediaVideosFirst(mixed);
   assert.deepEqual(
     ranked.map((r) => r.id),
-    ['nv', 'wv', 'pv', 'ni', 'wi', 'pi']
+    ['nv', 'wv', 'pv', 'pxv', 'ni', 'wi', 'pi', 'pxi']
   );
 });
 
-test('pickBestPixabayVideoUrl prefers medium tier and upgrades http://', () => {
+test('pickBestPixabayVideoUrl prefers large HD tier and upgrades http://', () => {
   assert.equal(
     pickBestPixabayVideoUrl({
       small: { url: 'http://cdn.pixabay.com/video/s.mp4' },
       medium: { url: 'http://cdn.pixabay.com/video/m.mp4' },
+      large: { url: 'http://cdn.pixabay.com/video/l.mp4' },
     }),
-    'https://cdn.pixabay.com/video/m.mp4'
+    'https://cdn.pixabay.com/video/l.mp4'
   );
   assert.equal(pickBestPixabayVideoUrl({ medium: { url: 'https://evil.example/m.mp4' } }), '');
 });
 
-test('pickBestNasaVideoUrl prefers medium/small mp4 renditions and upgrades http://', () => {
+test('pickBestNasaVideoUrl prefers large/medium mp4 renditions and upgrades http://', () => {
   const urls = [
     'http://images-assets.nasa.gov/video/apollo/apollo~orig.mp4',
     'http://images-assets.nasa.gov/video/apollo/apollo~medium.mp4',
+    'http://images-assets.nasa.gov/video/apollo/apollo~large.mp4',
     'http://images-assets.nasa.gov/video/apollo/apollo~thumb.jpg',
   ];
   assert.equal(
     pickBestNasaVideoUrl(urls),
-    'https://images-assets.nasa.gov/video/apollo/apollo~medium.mp4'
+    'https://images-assets.nasa.gov/video/apollo/apollo~large.mp4'
   );
   assert.equal(
     pickBestNasaImageUrl(
-      ['http://images-assets.nasa.gov/image/earth/earth~orig.jpg', 'http://images-assets.nasa.gov/image/earth/earth~large.jpg'],
+      ['http://images-assets.nasa.gov/image/earth/earth~medium.jpg', 'http://images-assets.nasa.gov/image/earth/earth~large.jpg'],
       ''
     ),
     'https://images-assets.nasa.gov/image/earth/earth~large.jpg'

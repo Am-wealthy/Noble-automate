@@ -1,4 +1,4 @@
-export type OpenMediaSource = 'nasa' | 'wikimedia' | 'pixabay' | 'freesound';
+export type OpenMediaSource = 'nasa' | 'wikimedia' | 'pixabay' | 'pexels' | 'freesound';
 export type OpenMediaType = 'video' | 'image' | 'audio';
 
 export interface OpenMediaItem {
@@ -21,6 +21,10 @@ const ALLOWED_HOST_SUFFIXES = [
   'wikipedia.org',
   'pixabay.com',
   'cdn.pixabay.com',
+  'pexels.com',
+  'api.pexels.com',
+  'videos.pexels.com',
+  'images.pexels.com',
   'freesound.org',
   'cdn.freesound.org',
 ];
@@ -64,11 +68,15 @@ export function cleanOpenMediaQuery(query: string): string {
 }
 
 /**
- * Enforces strict videos-first priority:
+ * Enforces strict ALL-videos-first priority:
  * 1. NASA videos
  * 2. Wikimedia Commons videos
- * 3. NASA images
- * 4. Wikimedia Commons images
+ * 3. Pixabay HD videos
+ * 4. Pexels HD videos
+ * 5. NASA high-res images
+ * 6. Wikimedia Commons high-res images
+ * 7. Pixabay images / 3D renders
+ * 8. Pexels high-res photos
  * (Audio / SFX sorted after visuals when mixed.)
  */
 export function rankOpenMediaVideosFirst(items: OpenMediaItem[]): OpenMediaItem[] {
@@ -76,13 +84,15 @@ export function rankOpenMediaVideosFirst(items: OpenMediaItem[]): OpenMediaItem[
     if (item.source === 'nasa' && item.mediaType === 'video') return 0;
     if (item.source === 'wikimedia' && item.mediaType === 'video') return 1;
     if (item.source === 'pixabay' && item.mediaType === 'video') return 2;
-    if (item.source === 'nasa' && item.mediaType === 'image') return 3;
-    if (item.source === 'wikimedia' && item.mediaType === 'image') return 4;
-    if (item.source === 'pixabay' && item.mediaType === 'image') return 5;
-    if (item.source === 'wikimedia' && item.mediaType === 'audio') return 6;
-    if (item.source === 'nasa' && item.mediaType === 'audio') return 7;
-    if (item.source === 'freesound' && item.mediaType === 'audio') return 8;
-    return 9;
+    if (item.source === 'pexels' && item.mediaType === 'video') return 3;
+    if (item.source === 'nasa' && item.mediaType === 'image') return 4;
+    if (item.source === 'wikimedia' && item.mediaType === 'image') return 5;
+    if (item.source === 'pixabay' && item.mediaType === 'image') return 6;
+    if (item.source === 'pexels' && item.mediaType === 'image') return 7;
+    if (item.source === 'wikimedia' && item.mediaType === 'audio') return 8;
+    if (item.source === 'nasa' && item.mediaType === 'audio') return 9;
+    if (item.source === 'freesound' && item.mediaType === 'audio') return 10;
+    return 11;
   };
   const seen = new Set<string>();
   const deduped: OpenMediaItem[] = [];
@@ -93,7 +103,13 @@ export function rankOpenMediaVideosFirst(items: OpenMediaItem[]): OpenMediaItem[
     seen.add(item.url);
     deduped.push(item);
   }
-  return deduped.sort((a, b) => rankOf(a) - rankOf(b));
+  return deduped.sort((a, b) => {
+    const rankDiff = rankOf(a) - rankOf(b);
+    if (rankDiff !== 0) return rankDiff;
+    const areaA = (a.width || 0) * (a.height || 0);
+    const areaB = (b.width || 0) * (b.height || 0);
+    return areaB - areaA;
+  });
 }
 
 export function pickBestNasaVideoUrl(manifestUrls: string[]): string {
@@ -101,7 +117,7 @@ export function pickBestNasaVideoUrl(manifestUrls: string[]): string {
     .map((u) => (typeof u === 'string' ? normalizeOpenMediaUrl(u) : ''))
     .filter((u) => u.toLowerCase().endsWith('.mp4'));
   if (mp4s.length === 0) return '';
-  for (const preferred of ['~medium.mp4', '~small.mp4', '~mobile.mp4', '~preview.mp4']) {
+  for (const preferred of ['~large.mp4', '~medium.mp4', '~orig.mp4', '~small.mp4', '~mobile.mp4', '~preview.mp4']) {
     const match = mp4s.find((u) => u.toLowerCase().includes(preferred));
     if (match) return match;
   }
@@ -112,7 +128,7 @@ export function pickBestNasaImageUrl(manifestUrls: string[], fallbackThumb = '')
   const imgs = manifestUrls
     .map((u) => (typeof u === 'string' ? normalizeOpenMediaUrl(u) : ''))
     .filter((u) => /\.(jpe?g|png)$/i.test(u));
-  for (const preferred of ['~large.', '~medium.', '~orig.']) {
+  for (const preferred of ['~large.', '~orig.', '~medium.']) {
     const match = imgs.find((u) => u.toLowerCase().includes(preferred));
     if (match) return match;
   }
@@ -122,7 +138,7 @@ export function pickBestNasaImageUrl(manifestUrls: string[], fallbackThumb = '')
 
 export function pickBestPixabayVideoUrl(videos?: Record<string, { url?: string }>): string {
   if (!videos || typeof videos !== 'object') return '';
-  for (const tier of ['medium', 'large', 'small', 'tiny']) {
+  for (const tier of ['large', 'medium', 'small', 'tiny']) {
     const candidate = normalizeOpenMediaUrl(videos[tier]?.url || '');
     if (candidate) return candidate;
   }

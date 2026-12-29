@@ -55,7 +55,7 @@ export function OpenMediaFinder() {
           Wikimedia &amp; NASA Media Finder (Videos First)
         </h2>
         <p className="text-xs text-slate-500 mt-0.5">
-          Pulls videos first, then images/3D renders, plus short sound effects from NASA, Wikimedia Commons, and Pixabay (when <span className="font-mono">PIXABAY_API_KEY</span> is set).
+          Pulls HD videos first from NASA, Wikimedia Commons, Pixabay, and Pexels (when keys are set), then high-res images/3D renders, plus Wikimedia SFX.
         </p>
       </div>
 
@@ -121,7 +121,7 @@ export function OpenMediaFinder() {
           <div className="space-y-3">
             <div className="flex items-center justify-between text-xs text-slate-500">
               <span>
-                {items.length} results for <span className="font-medium text-slate-800">"{searchedQuery}"</span> (ordered: NASA video → Wikimedia video → Pixabay video → images)
+                {items.length} results for <span className="font-medium text-slate-800">"{searchedQuery}"</span> (HD videos first: NASA → Wikimedia → Pixabay → Pexels → images)
               </span>
             </div>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">

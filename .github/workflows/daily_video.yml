@@ -16,6 +16,17 @@ on:
         required: false
         type: string
         default: ""
+      bgm_track:
+        description: "Shorts background music track (auto, 1, 2, 3, or 4)"
+        required: false
+        type: choice
+        options:
+          - auto
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+        default: auto
       notify_subscribers:
         description: "Notify subscribers on upload"
         required: false
@@ -84,6 +95,7 @@ jobs:
         env:
           VIDEO_FORMAT: ${{ inputs.format || 'short' }}
           TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
+          BGM_TRACK: ${{ inputs.bgm_track || 'auto' }}
           NOTIFY_SUBSCRIBERS: ${{ inputs.notify_subscribers || 'false' }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
           SKIP_UPLOAD: ${{ inputs.skip_upload && 'true' || 'false' }}
@@ -100,7 +112,7 @@ jobs:
             exit 1
           fi
 
-          ARGS=(--format "$VIDEO_FORMAT" --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
+          ARGS=(--format "$VIDEO_FORMAT" --bgm "$BGM_TRACK" --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
           if [ -n "$TOPIC_OVERRIDE" ]; then
             ARGS+=(--topic "$TOPIC_OVERRIDE")
           fi
@@ -111,6 +123,7 @@ jobs:
             ARGS+=(--skip-upload)
           fi
 
+          ls -lh public/assets/aistudio/*.mp3 || true
           python pipelines/auto_youtube.py "${ARGS[@]}"
 
       - name: Save rendered video & blueprint artifact
