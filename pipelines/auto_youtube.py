@@ -130,9 +130,10 @@ SHORT_VOICE = "en-US-ChristopherNeural"
 FPS = 30
 XFADE_COMP_SEC = 0.0  # concat pipeline keeps exact scene-locked audio duration
 
-LISTICLE_INTRO_SEC = 3.0   # exact 3-second hook intro
-LISTICLE_ITEM_SEC = 6.0    # hold each item visual for 6 seconds before switching to the next
-LISTICLE_OUTRO_SEC = 3.2   # looping takeaway + comment prompt + FOLLOW FOR MORE
+LISTICLE_INTRO_SEC = 2.0   # 0:00 - 0:02 exact intro hook (always first)
+LISTICLE_ITEM_SEC = 5.0    # 0:02 - 0:27 five countdown items x 5s each
+LISTICLE_OUTRO_SEC = 3.0   # 0:27 - 0:30 outro (no extra SFX or cards after outro)
+MAX_TOPIC_ATTEMPTS = 5     # restart fresh with a new topic if any item lacks exact video/image
 DEFAULT_HISTORY_PATH = REPO_ROOT / "output_history" / "history.json"
 
 
@@ -536,7 +537,7 @@ def generate_visual_listicle_with_gemini(
         if avoid_list:
             avoid_block = f"\nNEVER reuse any of these previously featured items: {avoid_list}\n"
 
-    prompt = f"""Create ONE completely original visual YouTube Short countdown (NO voiceover clutter, smooth 6-second holds per item) strictly about: "{topic}"
+    prompt = f"""Create ONE completely original visual YouTube Short countdown (NO voiceover clutter, exact 30-second pacing: 0:00-0:02 intro, 0:02-0:27 five items x 5s, 0:27-0:30 outro) strictly about: "{topic}"
 {avoid_block}
 STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
 - EVERY single item MUST literally belong to "{topic}" (e.g., if the topic is places, ONLY real famous geographic places; if animals, ONLY real named animal species; never mix categories or drift off-topic).
@@ -549,10 +550,10 @@ STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
 REQUIRED ELEMENTS (do NOT skip or duplicate ANY element):
 1. Chosen Topic: 1 clear line locked onto "{topic}".
 2. Clickable Title: short, clear title containing the main topic keyword.
-3. 3-Second Hook: 1 punchy sentence stating the topic + strongest [VISUAL] cue right away.
-4. Script & Matching Visuals (6-SECOND PACING):
+3. 2-Second Hook: 1 punchy sentence stating the topic + strongest [VISUAL] cue right away.
+4. Script & Matching Visuals (5-SECOND PACING, 0:02-0:27):
    - Exactly 5 UNIQUE real items counted down #5 -> #1 (save the most surprising/impressive for #1).
-   - Every item stays on screen 6 seconds with a brand-new HD visual & camera action!
+   - Every item stays on screen 5 seconds with a brand-new HD visual & camera action!
    - Each item MUST have:
      * `name`: crisp 1-4 words (easy for a child to read)
      * `canonical_name`: exact Wikipedia/official name of that exact place/species/object
@@ -825,10 +826,31 @@ def _build_offline_listicle(topic: str) -> dict[str, Any]:
     )
 
 
-def _wrap_title_lines(text: str, max_chars: int = 22) -> str:
-    words = text.strip().split()
-    if not words:
-        return ""
+def _wrap_text_lines(text: str, max_chars: int = 32, max_lines: int = 3) -> list[str]:
+    """Word-wrap text cleanly with balanced line splits so centered boxes never orphan 1 short word."""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return []
+    if len(clean) <= max_chars:
+        return [clean]
+    words = clean.split()
+    # Balanced 2-line split when the text fits comfortably across 2 lines
+    if max_lines >= 2 and len(clean) <= max_chars * 2 - 2 and len(words) >= 2:
+        best_idx = 1
+        best_diff = 10**9
+        for i in range(1, len(words)):
+            l1 = " ".join(words[:i])
+            l2 = " ".join(words[i:])
+            if len(l1) <= max_chars and len(l2) <= max_chars:
+                diff = abs(len(l1) - len(l2))
+                if diff < best_diff:
+                    best_diff = diff
+                    best_idx = i
+        l1 = " ".join(words[:best_idx])
+        l2 = " ".join(words[best_idx:])
+        if len(l1) <= max_chars and len(l2) <= max_chars:
+            return [l1, l2]
+
     lines: list[str] = []
     cur = words[0]
     for w in words[1:]:
@@ -837,12 +859,27 @@ def _wrap_title_lines(text: str, max_chars: int = 22) -> str:
         else:
             lines.append(cur)
             cur = w
-    lines.append(cur)
-    return "\\N".join(_escape_ass(ln) for ln in lines[:2])
+            if len(lines) >= max_lines:
+                break
+    if len(lines) < max_lines:
+        lines.append(cur)
+    return lines[:max_lines]
 
 
-def _write_listicle_ass(
-    ass_path: Path,
+def _pick_dejavu_font(bold: bool = True) -> str:
+    candidates = (
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        if bold
+        else ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    return candidates[0]
+
+
+def _build_safe_zone_drawtext_filters(
+    text_dir: Path,
     card_type: str,
     width: int,
     height: int,
@@ -852,75 +889,94 @@ def _write_listicle_ass(
     total_items: int = 5,
     fact: str = "",
     subline: str = "",
-) -> None:
-    """Write slow fade-in ASS graphics for intro, countdown item, or FOLLOW FOR MORE outro."""
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {width}
-PlayResY: {height}
-WrapStyle: 0
-ScaledBorderAndShadow: yes
+    prefix: str = "card",
+) -> str:
+    """Build exact FFmpeg `drawtext` filters strictly inside YouTube Shorts safe zone (1080x1920):
+      - All text strictly within y=450..1200 (never above y=400, never below y=1250).
+      - Top Banner/Header: y=450
+      - Rank Number (#5, #4, ...): x=(w-text_w)/2:y=780
+      - Main Item Title: x=(w-text_w)/2:y=880
+      - Description Text: x=(w-text_w)/2:y=980
+      - Every line gets a dark semi-transparent box: box=1:boxcolor=black@0.5:boxborderw=15
+    """
+    text_dir.mkdir(parents=True, exist_ok=True)
+    font_bold = _escape_ffmpeg_filter_path(Path(_pick_dejavu_font(bold=True)))
+    font_reg = _escape_ffmpeg_filter_path(Path(_pick_dejavu_font(bold=False)))
+    filters: list[str] = []
+    safe_dur = max(1.0, float(duration_sec))
+    counter = 0
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Kicker,DejaVu Sans,46,&H0015CCFA,&H0015CCFA,&H00000000,&HAA000000,-1,0,0,0,100,100,4,0,1,3,2,5,50,50,0,1
-Style: Intro,DejaVu Sans,70,&H00FFFFFF,&H00FFFFFF,&H00000000,&HBB000000,-1,0,0,0,100,100,1,0,1,5,3,5,48,48,0,1
-Style: Rank,DejaVu Sans,94,&H0015CCFA,&H0015CCFA,&H00000000,&HBB000000,-1,0,0,0,100,100,2,0,1,5,3,2,80,80,535,1
-Style: Name,DejaVu Sans,76,&H00FFFFFF,&H00FFFFFF,&H00000000,&HBB000000,-1,0,0,0,100,100,1,0,1,5,3,2,64,64,420,1
-Style: Fact,DejaVu Sans,43,&H00F1F5F9,&H00F1F5F9,&H00000000,&HAA000000,0,0,0,0,100,100,0,0,1,3,2,2,80,80,305,1
-Style: TopCounter,DejaVu Sans,34,&H00E2E8F0,&H00E2E8F0,&H00000000,&H99000000,-1,0,0,0,100,100,3,0,1,2,1,8,60,60,120,1
-Style: Outro,DejaVu Sans,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&HBB000000,-1,0,0,0,100,100,2,0,1,5,3,5,60,60,0,1
-Style: OutroSub,DejaVu Sans,42,&H0015CCFA,&H0015CCFA,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,3,2,5,80,80,0,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    end_t = _format_ass_time(duration_sec)
-    events: list[str] = []
+    def _add_line(
+        content: str,
+        y_px: int,
+        fontsize: int,
+        fontcolor: str,
+        bold: bool = True,
+        fade_in_start: float = 0.0,
+        fade_in_dur: float = 0.35,
+    ) -> None:
+        nonlocal counter
+        clean_line = re.sub(r"[\r\n]+", " ", str(content or "")).strip()
+        if not clean_line:
+            return
+        # Hard guard: NEVER allow text outside safe zone [450, 1185]
+        safe_y = max(450, min(1185, int(y_px)))
+        counter += 1
+        tf = text_dir / f"{prefix}_{counter:02d}.txt"
+        tf.write_text(clean_line, encoding="utf-8")
+        tf_esc = _escape_ffmpeg_filter_path(tf)
+        font_esc = font_bold if bold else font_reg
+        st = max(0.0, round(fade_in_start, 3))
+        fd = max(0.15, round(fade_in_dur, 3))
+        fade_out_st = max(st + fd + 0.1, round(safe_dur - 0.25, 3))
+        alpha_expr = (
+            f"if(lt(t,{st:.3f}),0,"
+            f"if(lt(t,{st + fd:.3f}),(t-{st:.3f})/{fd:.3f},"
+            f"if(gt(t,{fade_out_st:.3f}),max(0,({safe_dur:.3f}-t)/0.25),1)))"
+        )
+        filters.append(
+            f"drawtext=fontfile='{font_esc}':textfile='{tf_esc}':expansion=none:"
+            f"fontsize={fontsize}:fontcolor={fontcolor}:"
+            f"x=(w-text_w)/2:y={safe_y}:"
+            f"box=1:boxcolor=black@0.5:boxborderw=15:"
+            f"alpha='{alpha_expr}'"
+        )
 
     if card_type == "intro":
-        lines = [_escape_ass(ln) for ln in title.splitlines() if ln.strip()]
-        intro_text = "\\N".join(lines[:2])
-        events.append(
-            f"Dialogue: 1,0:00:00.00,{end_t},Kicker,,0,0,0,,{{\\pos({width // 2},760)\\fad(450,300)}}TOP {total_items}\n"
-        )
-        events.append(
-            f"Dialogue: 2,0:00:00.12,{end_t},Intro,,0,0,0,,{{\\pos({width // 2},960)\\fad(650,350)}}{intro_text}\n"
-        )
+        # 0:00 - 0:02 Intro Hook (ALWAYS FIRST)
+        _add_line(f"TOP {total_items}", y_px=450, fontsize=44, fontcolor="0xFACC15", bold=True, fade_in_start=0.0, fade_in_dur=0.28)
+        intro_lines = [ln.strip() for ln in str(title or "").splitlines() if ln.strip()]
+        if len(intro_lines) == 1:
+            intro_lines = _wrap_text_lines(intro_lines[0], max_chars=22, max_lines=2)
+        for i, ln in enumerate(intro_lines[:2]):
+            _add_line(ln.upper(), y_px=820 + i * 90, fontsize=46 if len(ln) > 20 else 54, fontcolor="white", bold=True, fade_in_start=0.08, fade_in_dur=0.35)
     elif card_type == "item":
-        name_wrapped = _wrap_title_lines(title.upper(), max_chars=20)
-        fact_esc = _escape_ass(fact)
-        if subline:
-            events.append(
-                f"Dialogue: 1,0:00:00.00,{end_t},TopCounter,,0,0,0,,{{\\fad(350,250)}}{_escape_ass(subline.upper())}\n"
-            )
-        events.append(
-            f"Dialogue: 2,0:00:00.10,{end_t},Rank,,0,0,0,,{{\\fad(550,350)}}#{rank}\n"
-        )
-        events.append(
-            f"Dialogue: 3,0:00:00.22,{end_t},Name,,0,0,0,,{{\\fad(800,350)}}{name_wrapped}\n"
-        )
-        if fact_esc:
-            fact_start = _format_ass_time(min(0.85, duration_sec * 0.25))
-            events.append(
-                f"Dialogue: 3,{fact_start},{end_t},Fact,,0,0,0,,{{\\fad(900,350)}}{fact_esc}\n"
-            )
-    else:  # outro
-        events.append(
-            f"Dialogue: 2,0:00:00.10,{end_t},Outro,,0,0,0,,{{\\pos({width // 2},890)\\fad(700,450)}}FOLLOW FOR MORE\n"
-        )
-        if subline:
-            sub_start = _format_ass_time(min(0.55, duration_sec * 0.25))
-            events.append(
-                f"Dialogue: 2,{sub_start},{end_t},OutroSub,,0,0,0,,{{\\pos({width // 2},1060)\\fad(800,450)}}{_escape_ass(subline)}\n"
-            )
+        # Top Banner/Header: y=450 (strictly >= 400)
+        header_lines = _wrap_text_lines(subline.upper(), max_chars=28, max_lines=2)
+        for i, ln in enumerate(header_lines):
+            _add_line(ln, y_px=450 + i * 62, fontsize=30, fontcolor="white", bold=True, fade_in_start=0.0, fade_in_dur=0.28)
+        # Rank Number (#5, #4, ...): x=(w-text_w)/2:y=780
+        _add_line(f"#{rank}", y_px=780, fontsize=64, fontcolor="0xFACC15", bold=True, fade_in_start=0.05, fade_in_dur=0.30)
+        # Main Item Title: x=(w-text_w)/2:y=880
+        title_upper = re.sub(r"\s+", " ", str(title or "")).strip().upper()
+        title_size = 38 if len(title_upper) > 22 else (44 if len(title_upper) > 17 else 52)
+        _add_line(title_upper, y_px=880, fontsize=title_size, fontcolor="white", bold=True, fade_in_start=0.14, fade_in_dur=0.38)
+        # Description Text: x=(w-text_w)/2:y=980 (never below y=1200/1250)
+        fact_lines = _wrap_text_lines(fact, max_chars=32, max_lines=3)
+        for i, ln in enumerate(fact_lines):
+            _add_line(ln, y_px=980 + i * 66, fontsize=33, fontcolor="0xF8FAFC", bold=False, fade_in_start=0.35, fade_in_dur=0.45)
+    else:  # outro (0:27 - 0:30, strictly inside safe zone)
+        _add_line("FOLLOW FOR MORE", y_px=820, fontsize=58, fontcolor="white", bold=True, fade_in_start=0.05, fade_in_dur=0.35)
+        prompt_lines = _wrap_text_lines(subline, max_chars=26, max_lines=3)
+        for i, ln in enumerate(prompt_lines):
+            _add_line(ln, y_px=940 + i * 66, fontsize=34, fontcolor="0xFACC15", bold=True, fade_in_start=0.25, fade_in_dur=0.40)
 
-    ass_path.write_text(header + "".join(events), encoding="utf-8")
+    return ",".join(filters)
 
 
 def _render_listicle_visual_card(
     media: dict[str, Any],
-    ass_path: Path,
+    drawtext_filter: str,
     card_type: str,
     duration_sec: float,
     out_mp4: Path,
@@ -928,34 +984,20 @@ def _render_listicle_visual_card(
     height: int,
     card_index: int,
 ) -> bool:
-    """Render one 1080x1920@30fps visual card keeping original video sound when available.
+    """Render one 1080x1920@30fps visual card keeping original HD visuals bright & crisp (zoompan for images).
     Returns True if the rendered card carries real source video audio."""
     safe_dur = max(1.0, round(duration_sec, 3))
     frames = max(30, int(round(safe_dur * FPS)))
-    ass_escaped = _escape_ffmpeg_filter_path(ass_path)
     media_path = Path(media["path"])
     is_video = media.get("media_type") == "video"
     keep_source_audio = is_video and _has_audio_stream(media_path)
 
-    if card_type in ("intro", "outro"):
-        scrim = f"drawbox=x=0:y=0:w={width}:h={height}:color=black@0.48:t=fill"
-    else:
-        scrim_bands = []
-        steps = 10
-        start_y = int(height * 0.48)
-        band_h = max(1, (height - start_y) // steps)
-        for i in range(steps):
-            alpha = 0.06 + 0.055 * i
-            by = start_y + i * band_h
-            bh = height - by if i == steps - 1 else band_h
-            scrim_bands.append(f"drawbox=x=0:y={by}:w={width}:h={bh}:color=black@{alpha:.3f}:t=fill")
-        scrim = ",".join(scrim_bands)
-
-    fade_out_st = max(0.2, safe_dur - 0.32)
+    fade_out_st = max(0.2, safe_dur - 0.25)
+    # No dark/blurred full-screen scrim! Crisp HD visuals + box=1:boxcolor=black@0.5:boxborderw=15 text boxes.
     polish = (
-        f"eq=contrast=1.04:saturation=1.08,{scrim},"
-        f"ass='{ass_escaped}',"
-        f"fade=t=in:st=0:d=0.28,fade=t=out:st={fade_out_st:.3f}:d=0.30,"
+        f"eq=contrast=1.04:saturation=1.06,"
+        f"{drawtext_filter},"
+        f"fade=t=in:st=0:d=0.20,fade=t=out:st={fade_out_st:.3f}:d=0.22,"
         f"setsar=1,format=yuv420p"
     )
 
@@ -1023,9 +1065,11 @@ def _mux_visual_short_with_bgm_and_sfx(
     audio_windows: list[tuple[float, float]],
     total_dur: float,
     out_mp4: Path,
+    outro_start_sec: float | None = None,
 ) -> None:
-    """Concatenate visual cards preserving real clip audio, ducking BGM cleanly during clips with sound, and layering Wikimedia SFX."""
+    """Concatenate visual cards preserving real clip audio, ducking BGM cleanly, and blocking ANY SFX at/after outro."""
     safe_total = max(1.0, round(total_dur, 3))
+    sfx_cutoff = round(outro_start_sec, 3) if outro_start_sec is not None else round(safe_total - 0.15, 3)
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
         list_file = Path(fh.name)
         for seg in segments:
@@ -1040,7 +1084,7 @@ def _mux_visual_short_with_bgm_and_sfx(
             f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[clipaudio]"
         ]
         mix_labels: list[str] = ["[clipaudio]"]
-        fade_out_st = max(0.3, safe_total - 1.4)
+        fade_out_st = max(0.3, safe_total - 1.2)
 
         # Smoothly duck BGM underneath any card that has real original video sound
         if audio_windows:
@@ -1055,28 +1099,30 @@ def _mux_visual_short_with_bgm_and_sfx(
                 f"[1:a]aresample=48000:async=1:first_pts=0,"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                 f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-                f"{bgm_vol_filter},afade=t=in:st=0:d=0.60,afade=t=out:st={fade_out_st:.3f}:d=1.40[bgm]"
+                f"{bgm_vol_filter},afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d=1.20[bgm]"
             )
             mix_labels.append("[bgm]")
         else:
             inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=110:duration={safe_total:.3f}"])
             audio_parts.append(
                 f"[1:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"volume=0.06,afade=t=in:st=0:d=0.5,afade=t=out:st={fade_out_st:.3f}:d=1.2[bgm]"
+                f"volume=0.06,afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.3f}:d=1.0[bgm]"
             )
             mix_labels.append("[bgm]")
 
         next_idx = 2
         for s_i, (start_sec, sfx_file) in enumerate(sfx_events):
-            if not sfx_file.is_file() or start_sec >= safe_total - 0.15:
+            # NEVER allow extra sound effects at or after the outro start (0:27+)
+            if not sfx_file.is_file() or start_sec >= sfx_cutoff - 0.15:
                 continue
+            max_sfx_len = round(min(1.6, max(0.2, sfx_cutoff - start_sec - 0.05)), 3)
             delay_ms = max(0, int(round(start_sec * 1000)))
             inputs.extend(["-i", str(sfx_file)])
             lbl = f"sfx{s_i}"
             audio_parts.append(
                 f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:2.2,asetpts=PTS-STARTPTS,volume=0.28,adelay={delay_ms}|{delay_ms},"
+                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume=0.28,adelay={delay_ms}|{delay_ms},"
                 f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f}[{lbl}]"
             )
             mix_labels.append(f"[{lbl}]")
@@ -1470,106 +1516,171 @@ def run_visual_short_pipeline(
     publish_at_hour_wat: int | None = None,
     publish_delay_minutes: int = 60,
 ) -> dict[str, Any]:
-    """Build a unique visual Top-5 Countdown Short (6s pacing, real clip audio + ducked BGM + Wikimedia SFX)."""
+    """Build a unique 30s visual Top-5 Short:
+    - 0:00 - 0:02 Intro Hook (always first)
+    - 0:02 - 0:27 Five countdown items (#5 -> #1, 5.0s each)
+    - 0:27 - 0:30 Outro ('FOLLOW FOR MORE', zero extra SFX/cards after outro)
+    - Safe-zone drawtext boxes (y=450..1200, box=1:boxcolor=black@0.5:boxborderw=15)
+    - Mandatory exact-match video -> exact-match zoomed image -> else restart AFRESH with new topic (no blank/blurred background!).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     width, height = 1080, 1920
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     history = _load_history(history_path)
-
-    if not topic:
-        topic = _pick_unique_topic("short", history, api_key, test_offline)
-
-    bgm_path, bgm_id = _select_short_bgm(topic, bgm_arg, last_bgm_id=history.get("last_bgm_id", ""))
-    log(f"Starting VISUAL SHORT pipeline | topic='{topic}' | size={width}x{height} | pacing=6.0s/item")
-    log(f"  Selected background music: {bgm_path.name if bgm_path else 'FFmpeg ambient fallback'}")
-
-    if test_offline:
-        listicle = _build_offline_listicle(topic)
-    else:
-        listicle = generate_visual_listicle_with_gemini(topic, api_key, avoid_items=history.get("used_items", []))
-
-    (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
-    items = listicle["items"]
-    log(f"Listicle ready: '{listicle['video_title']}' ({len(items)} unique items -> FOLLOW FOR MORE)")
-
-    if dry_run:
-        log("Dry-run complete — blueprint saved to output/blueprint.json.")
-        return {"status": "dry-run", "title": listicle["video_title"], "items": len(items), "bgm": bgm_path.name if bgm_path else ""}
-
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
     freesound_key = os.getenv("FREESOUND_API_KEY", "").strip()
 
+    excluded_topics = list(history.get("used_topics", []))
+    tried_topics: list[str] = []
+    max_attempts = 1 if (dry_run or test_offline) else MAX_TOPIC_ATTEMPTS
+
+    chosen_listicle: dict[str, Any] | None = None
+    chosen_bgm_path: Path | None = None
+    chosen_bgm_id = ""
+    chosen_used_urls: set[str] = set()
+
     with tempfile.TemporaryDirectory(prefix="yt_short_") as tmp:
         work_dir = Path(tmp)
-        media_dir = work_dir / "media"
+        text_dir = work_dir / "drawtext"
         sfx_dir = work_dir / "sfx"
-        used_urls: set[str] = set(history.get("used_urls", []))
-        segments: list[Path] = []
-        sfx_events: list[tuple[float, Path]] = []
-        audio_windows: list[tuple[float, float]] = []
-
         item_media_list: list[dict[str, Any]] = []
-        for idx, item in enumerate(items, start=1):
-            media: dict[str, Any] | None = None
-            if not test_offline:
-                alt_names = [item["canonical_name"]] if item.get("canonical_name") and item["canonical_name"] != item["name"] else []
-                media = fetch_best_visual_media(
-                    item["search_queries"],
-                    media_dir,
-                    used_urls=used_urls,
-                    pixabay_api_key=pixabay_key,
-                    pexels_api_key=pexels_key,
-                    required_subject=item["name"],
-                    alternate_names=alt_names,
-                    must_match_terms=item.get("must_match_terms"),
-                    forbidden_terms=item.get("forbidden_terms"),
-                    topic_context=listicle["chosen_topic"],
-                )
-            if not media:
-                media = _generate_fallback_backdrop(media_dir / f"item_bg_{idx:02d}.png", width, height, idx)
-                log(f"  Item #{item['rank']} '{item['name']}': fallback_bg (no exact-match video or image passed gate)")
+
+        for attempt in range(1, max_attempts + 1):
+            attempt_topic = topic if (attempt == 1 and topic) else _pick_unique_topic(
+                "short", {**history, "used_topics": excluded_topics}, api_key, test_offline
+            )
+            tried_topics.append(attempt_topic)
+            excluded_topics.append(attempt_topic)
+
+            bgm_path, bgm_id = _select_short_bgm(attempt_topic, bgm_arg, last_bgm_id=history.get("last_bgm_id", ""))
+            log(
+                f"Starting VISUAL SHORT pipeline (attempt {attempt}/{max_attempts}) | "
+                f"topic='{attempt_topic}' | timeline=0-2s intro / 2-27s items / 27-30s outro"
+            )
+            log(f"  Selected background music: {bgm_path.name if bgm_path else 'FFmpeg ambient fallback'}")
+
+            if test_offline:
+                listicle = _build_offline_listicle(attempt_topic)
             else:
+                listicle = generate_visual_listicle_with_gemini(
+                    attempt_topic, api_key, avoid_items=history.get("used_items", [])
+                )
+
+            items = listicle["items"]
+            (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
+            log(f"Listicle ready: '{listicle['video_title']}' ({len(items)} unique items -> FOLLOW FOR MORE)")
+
+            if dry_run:
+                log("Dry-run complete — blueprint saved to output/blueprint.json.")
+                return {
+                    "status": "dry-run",
+                    "title": listicle["video_title"],
+                    "items": len(items),
+                    "bgm": bgm_path.name if bgm_path else "",
+                }
+
+            media_dir = work_dir / f"media_attempt_{attempt}"
+            media_dir.mkdir(parents=True, exist_ok=True)
+            attempt_used_urls: set[str] = set(history.get("used_urls", []))
+            attempt_media: list[dict[str, Any]] = []
+            missing_item: dict[str, Any] | None = None
+
+            for idx, item in enumerate(items, start=1):
+                media: dict[str, Any] | None = None
+                if not test_offline:
+                    alt_names = (
+                        [item["canonical_name"]]
+                        if item.get("canonical_name") and item["canonical_name"] != item["name"]
+                        else []
+                    )
+                    media = fetch_best_visual_media(
+                        item["search_queries"],
+                        media_dir,
+                        used_urls=attempt_used_urls,
+                        pixabay_api_key=pixabay_key,
+                        pexels_api_key=pexels_key,
+                        required_subject=item["name"],
+                        alternate_names=alt_names,
+                        must_match_terms=item.get("must_match_terms"),
+                        forbidden_terms=item.get("forbidden_terms"),
+                        topic_context=listicle["chosen_topic"],
+                    )
+                else:
+                    media = _generate_fallback_backdrop(media_dir / f"offline_bg_{idx:02d}.png", width, height, idx)
+
+                if not media:
+                    missing_item = item
+                    log(
+                        f"  [ABORT TOPIC] Item #{item['rank']} '{item['name']}' has NO exact-match video or high-res image. "
+                        f"Refusing to render a dark/blurred background — restarting AFRESH with a new topic!"
+                    )
+                    break
+
                 log(
                     f"  Item #{item['rank']} '{item['name']}': {media['source']}:{media['media_type']} "
                     f"| score={media.get('relevance_score', 0):.2f} | rejected={media.get('rejected_off_topic', 0)} "
                     f"| title='{str(media.get('title') or '')[:55]}'"
                 )
-            item["matched_media"] = {
-                "source": media.get("source", ""),
-                "media_type": media.get("media_type", ""),
-                "title": str(media.get("title") or "")[:90],
-                "score": media.get("relevance_score", 0),
-                "match_reason": media.get("match_reason", ""),
-                "rejected_off_topic": media.get("rejected_off_topic", 0),
-            }
-            item_media_list.append(media)
+                item["matched_media"] = {
+                    "source": media.get("source", ""),
+                    "media_type": media.get("media_type", ""),
+                    "title": str(media.get("title") or "")[:90],
+                    "score": media.get("relevance_score", 0),
+                    "match_reason": media.get("match_reason", ""),
+                    "rejected_off_topic": media.get("rejected_off_topic", 0),
+                }
+                attempt_media.append(media)
+
+            if missing_item is None and len(attempt_media) == len(items):
+                chosen_listicle = listicle
+                chosen_bgm_path = bgm_path
+                chosen_bgm_id = bgm_id
+                chosen_used_urls = attempt_used_urls
+                item_media_list = attempt_media
+                break
+
+        if not chosen_listicle or len(item_media_list) != len(chosen_listicle["items"]):
+            raise RuntimeError(
+                f"Terminated cleanly after {max_attempts} fresh topic attempts ({tried_topics}): "
+                "could not verify an exact-match video or high-resolution image for every item. "
+                "No dark, blurred, or empty background was rendered."
+            )
+
+        listicle = chosen_listicle
+        items = listicle["items"]
+        bgm_path = chosen_bgm_path
+        bgm_id = chosen_bgm_id
+        used_urls = chosen_used_urls
 
         # Update saved blueprint with the exact verified media match per item
         (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
 
-        real_media = [m for m in item_media_list if m.get("source") != "fallback_bg"]
-        intro_bg = next((m for m in reversed(item_media_list) if m.get("source") != "fallback_bg"), item_media_list[-1])
-        outro_bg = real_media[0] if real_media else item_media_list[0]
+        intro_bg = item_media_list[-1]   # #1 item visual opens the 0:00-0:02 hook
+        outro_bg = item_media_list[0]    # #5 item visual closes the 0:27-0:30 outro (smooth loop)
 
-        intro_dur = 2.0 if test_offline else LISTICLE_INTRO_SEC
-        item_dur = 2.8 if test_offline else LISTICLE_ITEM_SEC
-        outro_dur = 2.2 if test_offline else LISTICLE_OUTRO_SEC
+        intro_dur = 2.0 if test_offline else LISTICLE_INTRO_SEC   # 0:00 - 0:02
+        item_dur = 2.0 if test_offline else LISTICLE_ITEM_SEC     # 5 items x 5s = 25s (0:02 - 0:27)
+        outro_dur = 3.0 if test_offline else LISTICLE_OUTRO_SEC   # 0:27 - 0:30
 
+        segments: list[Path] = []
+        sfx_events: list[tuple[float, Path]] = []
+        audio_windows: list[tuple[float, float]] = []
         cursor = 0.0
-        # 1. 3-second intro hook card
-        intro_ass = work_dir / "card_intro.ass"
-        _write_listicle_ass(
-            intro_ass,
+
+        # 1. 0:00 - 0:02 Intro Hook Card (ALWAYS FIRST — never at the end)
+        intro_dt = _build_safe_zone_drawtext_filters(
+            text_dir,
             card_type="intro",
             width=width,
             height=height,
             duration_sec=intro_dur,
             title=listicle["intro_title"],
             total_items=len(items),
+            prefix="intro",
         )
         intro_mp4 = work_dir / "card_00_intro.mp4"
-        intro_has_audio = _render_listicle_visual_card(intro_bg, intro_ass, "intro", intro_dur, intro_mp4, width, height, 0)
+        intro_has_audio = _render_listicle_visual_card(intro_bg, intro_dt, "intro", intro_dur, intro_mp4, width, height, 0)
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
         segments.append(intro_mp4)
@@ -1578,11 +1689,10 @@ def run_visual_short_pipeline(
             sfx_events.append((0.05, Path(intro_sfx["path"])))
         cursor += intro_dur
 
-        # 2. Countdown item cards (#5 -> #1, exact 6s pacing)
+        # 2. 0:02 - 0:27 Countdown Item Cards (#5 -> #1, exact 5.0s each)
         for idx, (item, media) in enumerate(zip(items, item_media_list), start=1):
-            card_ass = work_dir / f"card_{idx:02d}.ass"
-            _write_listicle_ass(
-                card_ass,
+            item_dt = _build_safe_zone_drawtext_filters(
+                text_dir,
                 card_type="item",
                 width=width,
                 height=height,
@@ -1592,9 +1702,10 @@ def run_visual_short_pipeline(
                 total_items=len(items),
                 fact=item["fact"],
                 subline=listicle["chosen_topic"],
+                prefix=f"item_{idx:02d}",
             )
             card_mp4 = work_dir / f"card_{idx:02d}.mp4"
-            has_a = _render_listicle_visual_card(media, card_ass, "item", item_dur, card_mp4, width, height, idx)
+            has_a = _render_listicle_visual_card(media, item_dt, "item", item_dur, card_mp4, width, height, idx)
             if has_a:
                 audio_windows.append((cursor, cursor + item_dur))
                 log(f"    -> keeping real video audio on #{item['rank']} '{item['name']}'")
@@ -1602,35 +1713,47 @@ def run_visual_short_pipeline(
 
             sfx_info = fetch_best_sfx(item.get("sfx_cue") or "whoosh", sfx_dir, freesound_api_key=freesound_key)
             if sfx_info.get("path"):
-                sfx_events.append((cursor + 0.08, Path(sfx_info["path"])))
+                sfx_events.append((cursor + 0.05, Path(sfx_info["path"])))
             cursor += item_dur
 
-        # 3. Outro card ("FOLLOW FOR MORE" + comment prompt)
-        outro_ass = work_dir / "card_outro.ass"
-        _write_listicle_ass(
-            outro_ass,
+        # 3. 0:27 - 0:30 Outro Card ("FOLLOW FOR MORE" — ZERO SFX after outro start!)
+        outro_start = cursor
+        outro_dt = _build_safe_zone_drawtext_filters(
+            text_dir,
             card_type="outro",
             width=width,
             height=height,
             duration_sec=outro_dur,
             subline=listicle["comment_question"],
+            prefix="outro",
         )
         outro_mp4 = work_dir / "card_99_outro.mp4"
-        outro_has_audio = _render_listicle_visual_card(outro_bg, outro_ass, "outro", outro_dur, outro_mp4, width, height, 99)
+        outro_has_audio = _render_listicle_visual_card(outro_bg, outro_dt, "outro", outro_dur, outro_mp4, width, height, 99)
         if outro_has_audio:
             audio_windows.append((cursor, cursor + outro_dur))
         segments.append(outro_mp4)
-        outro_sfx = fetch_best_sfx("chime", sfx_dir, freesound_api_key=freesound_key)
-        if outro_sfx.get("path"):
-            sfx_events.append((cursor + 0.08, Path(outro_sfx["path"])))
         cursor += outro_dur
+
+        # Sanity assert: intro ALWAYS first, outro ALWAYS last, zero SFX at/after outro start
+        assert segments[0].name == "card_00_intro.mp4", "Intro card MUST be first!"
+        assert segments[-1].name == "card_99_outro.mp4", "Outro card MUST be last!"
+        sfx_events = [(t, p) for t, p in sfx_events if t < outro_start - 0.15]
 
         final_mp4 = out_dir / "final_video.mp4"
         log(
-            f"Muxing {len(segments)} cards ({cursor:.1f}s) | real-audio clips={len(audio_windows)} | "
-            f"BGM={bgm_path.name if bgm_path else 'synth'} | SFX={len(sfx_events)}..."
+            f"Muxing {len(segments)} cards ({cursor:.1f}s: intro 0-{intro_dur:.0f}s, "
+            f"items {intro_dur:.0f}-{outro_start:.0f}s, outro {outro_start:.0f}-{cursor:.0f}s) | "
+            f"real-audio clips={len(audio_windows)} | BGM={bgm_path.name if bgm_path else 'synth'} | SFX={len(sfx_events)} (0 post-outro)..."
         )
-        _mux_visual_short_with_bgm_and_sfx(segments, bgm_path, sfx_events, audio_windows, cursor, final_mp4)
+        _mux_visual_short_with_bgm_and_sfx(
+            segments,
+            bgm_path,
+            sfx_events,
+            audio_windows,
+            cursor,
+            final_mp4,
+            outro_start_sec=outro_start,
+        )
 
         sync_check = verify_audio_matches_video(final_mp4, max_drift_sec=0.5)
         log(f"Audio/video sync check: {sync_check}")
@@ -1641,9 +1764,9 @@ def run_visual_short_pipeline(
         lines = [
             f"Chosen Topic: {listicle['chosen_topic']}",
             f"Clickable Title: {listicle['video_title']}",
-            f"3-Second Hook: {listicle['hook_3s']}",
+            f"2-Second Hook: {listicle['hook_3s']}",
             "",
-            "Script & Matching Visuals (6s pacing):",
+            "Script & Matching Visuals (0:00-0:02 intro, 0:02-0:27 items x 5s, 0:27-0:30 outro):",
         ]
         for item in items:
             lines.append(
