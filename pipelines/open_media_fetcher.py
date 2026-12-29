@@ -93,6 +93,13 @@ REJECT_VISUAL_TERMS = (
     "town hall", "committee hearing", "oral history", "symposium", "keynote", "audio only",
 )
 
+# Precompiled word-boundary regexes so "icon" never rejects "iconic" and "graph" never rejects "photograph"/"geography"!
+_REJECT_VISUAL_PATTERNS = tuple(
+    (bad.strip(), re.compile(rf"\b{re.escape(bad.strip())}\b"))
+    for bad in REJECT_VISUAL_TERMS
+    if bad.strip()
+)
+
 SPACE_KEYWORDS = (
     "space", "nasa", "planet", "planets", "galaxy", "galaxies", "nebula", "star", "stars",
     "moon", "lunar", "mars", "jupiter", "saturn", "venus", "mercury", "neptune", "uranus",
@@ -197,7 +204,11 @@ def _token_matches_text(token: str, norm_text: str, word_set: set[str]) -> bool:
 
 
 def _is_rejected_visual(item: dict[str, Any], subject_text: str) -> bool:
-    """Reject maps, flags, logos, diagrams, speeches, interviews, etc. unless the subject asks for them."""
+    """Reject maps, flags, logos, diagrams, speeches, interviews, etc. unless the subject asks for them.
+
+    Uses strict word-boundary matching so words like 'photograph', 'photographed',
+    'oceanography', 'geographic', or 'iconic' are NEVER falsely rejected!
+    """
     meta = _normalize_text(item.get("raw_meta_text") or "")
     title = _normalize_text(item.get("title") or "")
     url_lower = str(item.get("url") or "").lower()
@@ -205,13 +216,12 @@ def _is_rejected_visual(item: dict[str, Any], subject_text: str) -> bool:
 
     if url_lower.endswith((".svg", ".pdf", ".tif", ".tiff", ".gif")):
         return True
-    if "locator" in title and "locator" not in subj_norm:
+    if re.search(r"\blocator\b", title) and not re.search(r"\blocator\b", subj_norm):
         return True
 
-    combined = f" {title} {meta} "
-    for bad in REJECT_VISUAL_TERMS:
-        bad_clean = bad.strip()
-        if bad_clean and bad_clean in combined and bad_clean not in subj_norm:
+    combined = f"{title} {meta}"
+    for bad_clean, pattern in _REJECT_VISUAL_PATTERNS:
+        if pattern.search(combined) and not re.search(rf"\b{re.escape(bad_clean)}\b", subj_norm):
             return True
 
     # On Wikimedia/NASA, standalone "map" or "flag" in the filename title is almost never scenic footage
@@ -276,16 +286,6 @@ def score_media_relevance(
     word_set = set(meta_norm.split())
     title_word_set = set(title_norm.split())
 
-    # Check explicit must_match_terms if Gemini provided distinguishing anchors
-    if must_match_terms:
-        clean_must = [t for m in must_match_terms for t in _extract_core_tokens(m)]
-        # Deduplicate while preserving order
-        clean_must = list(dict.fromkeys(clean_must))
-        if clean_must:
-            must_hits = sum(1 for t in clean_must if _token_matches_text(t, meta_norm, word_set))
-            if must_hits < len(clean_must):
-                return False, 0.0, f"missing must-match term ({must_hits}/{len(clean_must)} of {clean_must})"
-
     # Evaluate primary subject name and any alternate canonical names (e.g., Wikipedia title or pre-comma name)
     name_candidates: list[str] = [subject]
     if "," in subject:
@@ -296,6 +296,22 @@ def score_media_relevance(
         a = str(alt or "").strip()
         if a and a.lower() not in {x.lower() for x in name_candidates}:
             name_candidates.append(a)
+
+    # Check if this is an EXACT canonical Wikipedia article match (e.g. Wikipedia page titled "Cheetah" or "Buckingham Palace")
+    raw_title_only = _normalize_text(str(item.get("title") or ""))
+    is_exact_wiki_article = item.get("source") == "wikipedia" and any(
+        raw_title_only == _normalize_text(c) for c in name_candidates if _normalize_text(c)
+    )
+
+    # Check explicit must_match_terms if Gemini provided distinguishing anchors.
+    # (For an exact canonical Wikipedia article whose title already equals the subject, don't let an overly narrow extra word reject the real lead photo.)
+    if must_match_terms and not is_exact_wiki_article:
+        clean_must = [t for m in must_match_terms for t in _extract_core_tokens(m)]
+        clean_must = list(dict.fromkeys(clean_must))
+        if clean_must:
+            must_hits = sum(1 for t in clean_must if _token_matches_text(t, meta_norm, word_set))
+            if must_hits < len(clean_must):
+                return False, 0.0, f"missing must-match term ({must_hits}/{len(clean_must)} of {clean_must})"
 
     best_score = 0.0
     best_ok = False
@@ -480,60 +496,38 @@ def search_nasa_media(query: str, media_type: str, limit: int = 8) -> list[dict[
     return results
 
 
-def search_wikipedia_lead_image(query: str, limit: int = 3) -> list[dict[str, Any]]:
-    """Fetch the exact canonical high-resolution lead photograph from English Wikipedia."""
-    q = _clean_query(query)
-    if not q:
-        return []
-    try:
-        payload = _http_get_json(
-            WIKIPEDIA_API_URL,
-            params={
-                "action": "query",
-                "format": "json",
-                "generator": "search",
-                "gsrsearch": q,
-                "gsrnamespace": "0",
-                "gsrlimit": max(1, min(6, limit)),
-                "prop": "pageimages|description",
-                "piprop": "original|thumbnail",
-                "pithumbsize": "1600",
-                "pilicense": "any",
-            },
-        )
-    except Exception:
-        return []
-
-    pages = list(((payload.get("query") or {}).get("pages") or {}).values())
-    pages.sort(key=lambda p: int(p.get("index") or 99))
+def _extract_wiki_pages_to_items(pages: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for page in pages:
+        if page.get("missing") is not None:
+            continue
         title = str(page.get("title") or "").strip()
         desc = str(page.get("description") or "").strip()
         orig = page.get("original") or {}
         thumb = page.get("thumbnail") or {}
         orig_url = _normalize_open_media_url(str(orig.get("source") or ""))
         thumb_url = _normalize_open_media_url(str(thumb.get("source") or ""))
-        url = orig_url or thumb_url
-        w = int(orig.get("width") or thumb.get("width") or 0)
-        h = int(orig.get("height") or thumb.get("height") or 0)
+        orig_w = int(orig.get("width") or 0)
+        orig_h = int(orig.get("height") or 0)
+        thumb_w = int(thumb.get("width") or 0)
+        thumb_h = int(thumb.get("height") or 0)
+
+        # Prefer crisp 1600px thumbnail when available (faster, avoids Wikimedia 429/timeout on huge raw images)
+        if thumb_url and thumb_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and (thumb_w >= 800 or orig_w > 2200 or not orig_url):
+            url, w, h = thumb_url, thumb_w or orig_w, thumb_h or orig_h
+        else:
+            url, w, h = orig_url or thumb_url, orig_w or thumb_w, orig_h or thumb_h
+
         if not url or not _is_safe_https_url(url):
             continue
         lower_url = url.lower()
         if not lower_url.endswith((".jpg", ".jpeg", ".png", ".webp")):
             if thumb_url and thumb_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                url = thumb_url
-                w = int(thumb.get("width") or w)
-                h = int(thumb.get("height") or h)
+                url, w, h = thumb_url, thumb_w or w, thumb_h or h
             else:
                 continue
         if w and w < 600:
             continue
-        # If the original exceeds massive sizes (>6000px), prefer crisp 1600px thumbnail for faster download
-        if w > 5000 and thumb_url and thumb_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-            url = thumb_url
-            w = int(thumb.get("width") or w)
-            h = int(thumb.get("height") or h)
 
         results.append(
             {
@@ -544,6 +538,7 @@ def search_wikipedia_lead_image(query: str, limit: int = 3) -> list[dict[str, An
                 "source": "wikipedia",
                 "media_type": "image",
                 "url": url,
+                "fallback_url": orig_url if (orig_url and orig_url != url and orig_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))) else "",
                 "thumbnail_url": thumb_url or url,
                 "license": "Wikimedia / Wikipedia Commons",
                 "duration_sec": 0.0,
@@ -553,6 +548,74 @@ def search_wikipedia_lead_image(query: str, limit: int = 3) -> list[dict[str, An
         )
         if len(results) >= limit:
             break
+    return results
+
+
+def search_wikipedia_lead_image(query: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Fetch the exact canonical high-resolution lead photograph from English Wikipedia.
+
+    Tries exact article lookup (`titles=...&redirects=1`) first, then falls back to `generator=search`.
+    """
+    q = _clean_query(query)
+    if not q:
+        return []
+    results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    # 1. Exact article lookup with automatic redirects (e.g. "Buckingham Palace", "Cheetah", "Monaco")
+    try:
+        exact_payload = _http_get_json(
+            WIKIPEDIA_API_URL,
+            params={
+                "action": "query",
+                "format": "json",
+                "titles": q,
+                "redirects": "1",
+                "prop": "pageimages|description",
+                "piprop": "original|thumbnail",
+                "pithumbsize": "1600",
+                "pilicense": "any",
+            },
+        )
+        exact_pages = list(((exact_payload.get("query") or {}).get("pages") or {}).values())
+        for item in _extract_wiki_pages_to_items(exact_pages, limit):
+            if item["id"] not in seen_ids:
+                seen_ids.add(item["id"])
+                results.append(item)
+    except Exception:
+        pass
+
+    if len(results) >= limit:
+        return results[:limit]
+
+    # 2. Search fallback for alternate phrasings or sub-topics
+    try:
+        payload = _http_get_json(
+            WIKIPEDIA_API_URL,
+            params={
+                "action": "query",
+                "format": "json",
+                "generator": "search",
+                "gsrsearch": q,
+                "gsrnamespace": "0",
+                "gsrlimit": max(1, min(6, limit + 2)),
+                "redirects": "1",
+                "prop": "pageimages|description",
+                "piprop": "original|thumbnail",
+                "pithumbsize": "1600",
+                "pilicense": "any",
+            },
+        )
+        pages = list(((payload.get("query") or {}).get("pages") or {}).values())
+        pages.sort(key=lambda p: int(p.get("index") or 99))
+        for item in _extract_wiki_pages_to_items(pages, limit):
+            if item["id"] not in seen_ids:
+                seen_ids.add(item["id"])
+                results.append(item)
+                if len(results) >= limit:
+                    break
+    except Exception:
+        pass
     return results
 
 
@@ -610,12 +673,12 @@ def search_wikimedia_media(query: str, media_type: str, limit: int = 8) -> list[
             w = int(info.get("width") or 0)
             if w and w < 640:
                 continue
-            if size > MAX_IMAGE_BYTES:
-                thumb_fallback = str(info.get("thumburl") or "").strip()
-                if thumb_fallback and _is_safe_https_url(thumb_fallback):
-                    url = thumb_fallback
-                else:
-                    continue
+            thumb_fallback = str(info.get("thumburl") or "").strip()
+            # Prefer crisp 1600px JPEG/PNG thumbnail on large Wikimedia photos to avoid timeouts & 429s
+            if (size > MAX_IMAGE_BYTES or w > 2200) and thumb_fallback and _is_safe_https_url(thumb_fallback):
+                url = thumb_fallback
+            elif size > MAX_IMAGE_BYTES:
+                continue
         elif media_type == "audio":
             if not (mime.startswith("audio/") or url.lower().endswith((".ogg", ".wav", ".mp3", ".flac"))):
                 continue
@@ -961,27 +1024,53 @@ def search_open_sfx(query: str, freesound_api_key: str = "", limit: int = 6) -> 
 
 
 def _download_file(url: str, dest: Path, max_bytes: int) -> Path:
+    import time
+    from urllib.error import HTTPError
+
     if not _is_safe_https_url(url):
         raise ValueError(f"Blocked unsafe download URL: {url}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = Request(url, headers={"User-Agent": USER_AGENT})
-    with urlopen(req, timeout=30) as resp:
-        total = 0
-        with open(dest, "wb") as fh:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    fh.close()
-                    dest.unlink(missing_ok=True)
-                    raise ValueError(f"File exceeded max allowed size ({max_bytes} bytes)")
-                fh.write(chunk)
-    if not dest.is_file() or dest.stat().st_size < 1024:
-        dest.unlink(missing_ok=True)
-        raise RuntimeError("Downloaded file is empty or too small")
-    return dest
+    host = (urlparse(url).hostname or "").lower()
+    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    if host.endswith("wikimedia.org") or host.endswith("wikipedia.org"):
+        headers["Referer"] = "https://commons.wikimedia.org/"
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            req = Request(url, headers=headers)
+            with urlopen(req, timeout=30) as resp:
+                total = 0
+                with open(dest, "wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            fh.close()
+                            dest.unlink(missing_ok=True)
+                            raise ValueError(f"File exceeded max allowed size ({max_bytes} bytes)")
+                        fh.write(chunk)
+            if not dest.is_file() or dest.stat().st_size < 1024:
+                dest.unlink(missing_ok=True)
+                raise RuntimeError("Downloaded file is empty or too small")
+            return dest
+        except HTTPError as exc:
+            last_err = exc
+            dest.unlink(missing_ok=True)
+            if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(1.2)
+                continue
+            raise
+        except Exception as exc:
+            last_err = exc
+            dest.unlink(missing_ok=True)
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise
+    raise last_err or RuntimeError(f"Failed to download {url}")
 
 
 def fetch_best_visual_media(
@@ -1023,6 +1112,8 @@ def fetch_best_visual_media(
     verified_images: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     rejected_count = 0
+    reject_reasons: dict[str, int] = {}
+    dl_errors: list[str] = []
 
     for q in ordered_queries[:4]:
         found = search_open_visual_media(
@@ -1047,6 +1138,8 @@ def fetch_best_visual_media(
             )
             if not ok:
                 rejected_count += 1
+                key_reason = reason.split("(")[0].strip()
+                reject_reasons[key_reason] = reject_reasons.get(key_reason, 0) + 1
                 continue
             enriched = {**item, "relevance_score": score, "match_reason": reason}
             if item["media_type"] == "video":
@@ -1066,28 +1159,34 @@ def fetch_best_visual_media(
         url = item["url"]
         if url in used:
             continue
-        ext = Path(urlparse(url).path).suffix.lower()
-        if item["media_type"] == "video":
-            if ext not in (".mp4", ".webm", ".ogv", ".mov"):
-                ext = ".mp4"
-            max_b = MAX_VIDEO_BYTES
-        else:
-            if ext not in (".jpg", ".jpeg", ".png", ".webp"):
-                ext = ".jpg"
-            max_b = MAX_IMAGE_BYTES
-        digest = hashlib.sha1(url.encode()).hexdigest()[:12]
-        dest = out_dir / f"{item['source']}_{item['media_type']}_{digest}{ext}"
-        try:
-            _download_file(url, dest, max_bytes=max_b)
-            used.add(url)
-            return {
-                **item,
-                "path": str(dest),
-                "provider": item["source"],
-                "rejected_off_topic": rejected_count,
-            }
-        except Exception:
-            continue
+        candidate_urls = [url]
+        fb_url = str(item.get("fallback_url") or "")
+        if fb_url and fb_url not in candidate_urls and fb_url not in used:
+            candidate_urls.append(fb_url)
+        max_b = MAX_VIDEO_BYTES if item["media_type"] == "video" else MAX_IMAGE_BYTES
+        for try_url in candidate_urls:
+            ext = Path(urlparse(try_url).path).suffix.lower()
+            if item["media_type"] == "video":
+                if ext not in (".mp4", ".webm", ".ogv", ".mov"):
+                    ext = ".mp4"
+            else:
+                if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                    ext = ".jpg"
+            digest = hashlib.sha1(try_url.encode()).hexdigest()[:12]
+            dest = out_dir / f"{item['source']}_{item['media_type']}_{digest}{ext}"
+            try:
+                _download_file(try_url, dest, max_bytes=max_b)
+                used.add(url)
+                used.add(try_url)
+                return {
+                    **item,
+                    "url": try_url,
+                    "path": str(dest),
+                    "provider": item["source"],
+                    "rejected_off_topic": rejected_count,
+                }
+            except Exception as exc:
+                dl_errors.append(f"{item['source']}:{str(exc)[:60]}")
 
     # Last precision retry: direct exact Wikipedia lead photograph for alternate canonical names
     if subject:
@@ -1104,26 +1203,43 @@ def fetch_best_visual_media(
                     topic_context=topic_context,
                 )
                 if not ok:
+                    rejected_count += 1
+                    key_reason = reason.split("(")[0].strip()
+                    reject_reasons[key_reason] = reject_reasons.get(key_reason, 0) + 1
                     continue
-                ext = Path(urlparse(url).path).suffix.lower()
-                if ext not in (".jpg", ".jpeg", ".png", ".webp"):
-                    ext = ".jpg"
-                digest = hashlib.sha1(url.encode()).hexdigest()[:12]
-                dest = out_dir / f"wikipedia_image_{digest}{ext}"
-                try:
-                    _download_file(url, dest, max_bytes=MAX_IMAGE_BYTES)
-                    used.add(url)
-                    return {
-                        **item,
-                        "path": str(dest),
-                        "provider": "wikipedia",
-                        "relevance_score": score,
-                        "match_reason": f"wiki lead retry: {reason}",
-                        "rejected_off_topic": rejected_count,
-                    }
-                except Exception:
-                    continue
+                candidate_urls = [url]
+                fb_url = str(item.get("fallback_url") or "")
+                if fb_url and fb_url not in candidate_urls and fb_url not in used:
+                    candidate_urls.append(fb_url)
+                for try_url in candidate_urls:
+                    ext = Path(urlparse(try_url).path).suffix.lower()
+                    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                        ext = ".jpg"
+                    digest = hashlib.sha1(try_url.encode()).hexdigest()[:12]
+                    dest = out_dir / f"wikipedia_image_{digest}{ext}"
+                    try:
+                        _download_file(try_url, dest, max_bytes=MAX_IMAGE_BYTES)
+                        used.add(url)
+                        used.add(try_url)
+                        return {
+                            **item,
+                            "url": try_url,
+                            "path": str(dest),
+                            "provider": "wikipedia",
+                            "relevance_score": score,
+                            "match_reason": f"wiki lead retry: {reason}",
+                            "rejected_off_topic": rejected_count,
+                        }
+                    except Exception as exc:
+                        dl_errors.append(f"wiki_retry:{str(exc)[:60]}")
 
+    top_reasons = sorted(reject_reasons.items(), key=lambda kv: -kv[1])[:3]
+    print(
+        f"    [media-diag] '{subject}': candidates_seen={len(seen_urls)} "
+        f"verified_vid={len(verified_videos)} verified_img={len(verified_images)} "
+        f"rejected={rejected_count} top_reject={top_reasons} dl_errors={dl_errors[:3]}",
+        flush=True,
+    )
     return None
 
 

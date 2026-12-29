@@ -256,8 +256,10 @@ def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str,
             if video_format == "short":
                 style_hint = (
                     "Invent ONE super fascinating, curiosity-sparking '5 Most ...' or '5 ...' visual countdown topic "
-                    "about extraordinary places, rare/beautiful animals, ocean mysteries, mega-engineering, extreme nature, "
-                    "space wonders, or record-breaking world facts that viewers love watching with HD video."
+                    "about iconic, heavily photographed real-world subjects: famous landmarks, cities, luxury places, "
+                    "bridges, castles, waterfalls, volcanoes, mountains, rare/beautiful animals, birds, space wonders, "
+                    "or record-breaking engineering. AVOID invisible/unphotographed topics like 'deepest ocean trenches' "
+                    "or 'submerged lost cities' that only have maps or sonar scans."
                 )
             else:
                 style_hint = (
@@ -664,6 +666,101 @@ Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schem
     except Exception as exc:
         log(f"  [audit] skipped secondary check ({str(exc)[:80]})")
     return listicle
+
+
+def _replace_missing_listicle_item_with_gemini(
+    topic: str,
+    missing_item: dict[str, Any],
+    keep_names: list[str],
+    rejected_names: list[str],
+    api_key: str,
+) -> dict[str, Any] | None:
+    """Replace ONE item that lacked an exact-match photo/video with a famous, heavily photographed alternative."""
+    from google import genai
+    from google.genai import types
+
+    if not api_key:
+        return None
+
+    avoid_all = list(dict.fromkeys([n for n in (keep_names + rejected_names) if n]))
+    prompt = f"""In a Top-5 YouTube Short about "{topic}", item #{missing_item['rank']} ("{missing_item['name']}") did NOT have a verified high-resolution real photo or video available.
+
+Pick ONE replacement item that:
+1. 100% literally belongs to "{topic}" (exact same category, NEVER off-topic).
+2. Is EXTREMELY famous, iconic, and heavily photographed with a real English Wikipedia article and free Wikimedia Commons photos (no obscure private houses, no underwater sonar sites).
+3. Is NOT any of these: {json.dumps(avoid_all, ensure_ascii=False)}
+
+Return ONLY valid JSON:
+{{
+  "rank": {int(missing_item['rank'])},
+  "name": "1-4 crisp words",
+  "canonical_name": "Exact Wikipedia article title",
+  "must_match_terms": ["1-2 exact words"],
+  "forbidden_terms": [],
+  "fact": "short 5-10 word TRUE educational fact",
+  "visual_cue": "exact camera/visual shot description",
+  "on_screen_text": "2-4 bold highlight words",
+  "search_queries": ["canonical_name", "canonical_name photo", "canonical_name landmark"],
+  "sfx_cue": "{missing_item.get('sfx_cue') or 'whoosh'}"
+}}"""
+    client = genai.Client(api_key=api_key)
+    for model_name in _gemini_models():
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            raw = _parse_json_object(resp.text or "")
+            name = re.sub(r"\s+", " ", str(raw.get("name") or "")).strip()[:36]
+            if not name:
+                continue
+            name_key = re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
+            avoid_keys = {re.sub(r"[^a-z0-9]+", " ", x.lower()).strip() for x in avoid_all}
+            if not name_key or name_key in avoid_keys:
+                continue
+            canonical_name = re.sub(r"\s+", " ", str(raw.get("canonical_name") or name)).strip()[:52]
+            fact = re.sub(r"\s+", " ", str(raw.get("fact") or "")).strip()[:76]
+            visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or canonical_name)).strip()[:90]
+            on_screen_text = re.sub(r"\s+", " ", str(raw.get("on_screen_text") or name)).strip()[:36]
+            raw_must = raw.get("must_match_terms")
+            must_match_terms = (
+                [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_must if str(x).strip()][:3]
+                if isinstance(raw_must, list)
+                else []
+            )
+            raw_forbid = raw.get("forbidden_terms")
+            forbidden_terms = (
+                [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_forbid if str(x).strip()][:4]
+                if isinstance(raw_forbid, list)
+                else []
+            )
+            primary_lower = canonical_name.lower()
+            name_lower = name.lower()
+            base_name_lower = name.split(",", 1)[0].strip().lower()
+            anchored = [canonical_name, name]
+            for q in (raw.get("search_queries") or []):
+                qc = re.sub(r"\s+", " ", str(q or "")).strip()[:80]
+                if qc and (primary_lower in qc.lower() or name_lower in qc.lower() or (len(base_name_lower) >= 4 and base_name_lower in qc.lower())):
+                    anchored.append(qc)
+            return {
+                "rank": int(missing_item["rank"]),
+                "name": name,
+                "canonical_name": canonical_name,
+                "must_match_terms": must_match_terms,
+                "forbidden_terms": forbidden_terms,
+                "fact": fact,
+                "visual_cue": visual_cue,
+                "on_screen_text": on_screen_text,
+                "search_queries": list(dict.fromkeys(q for q in anchored if q))[:4],
+                "sfx_cue": re.sub(r"\s+", " ", str(raw.get("sfx_cue") or missing_item.get("sfx_cue") or "whoosh")).strip()[:32],
+            }
+        except Exception as exc:
+            if "404" in str(exc) or "NOT_FOUND" in str(exc):
+                continue
+            log(f"  [replace] error getting substitute item: {str(exc)[:100]}")
+            break
+    return None
 
 
 def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
@@ -1585,35 +1682,69 @@ def run_visual_short_pipeline(
             attempt_used_urls: set[str] = set(history.get("used_urls", []))
             attempt_media: list[dict[str, Any]] = []
             missing_item: dict[str, Any] | None = None
+            rejected_item_names: list[str] = list(history.get("used_items", []))
+            replacements_used = 0
+            max_replacements_per_topic = 3
 
             for idx, item in enumerate(items, start=1):
                 media: dict[str, Any] | None = None
-                if not test_offline:
-                    alt_names = (
-                        [item["canonical_name"]]
-                        if item.get("canonical_name") and item["canonical_name"] != item["name"]
-                        else []
+                current_item = item
+                slot_tries = 0
+                while True:
+                    if not test_offline:
+                        alt_names = (
+                            [current_item["canonical_name"]]
+                            if current_item.get("canonical_name") and current_item["canonical_name"] != current_item["name"]
+                            else []
+                        )
+                        media = fetch_best_visual_media(
+                            current_item["search_queries"],
+                            media_dir,
+                            used_urls=attempt_used_urls,
+                            pixabay_api_key=pixabay_key,
+                            pexels_api_key=pexels_key,
+                            required_subject=current_item["name"],
+                            alternate_names=alt_names,
+                            must_match_terms=current_item.get("must_match_terms"),
+                            forbidden_terms=current_item.get("forbidden_terms"),
+                            topic_context=listicle["chosen_topic"],
+                        )
+                    else:
+                        media = _generate_fallback_backdrop(media_dir / f"offline_bg_{idx:02d}.png", width, height, idx)
+
+                    if media:
+                        if current_item is not item:
+                            items[idx - 1] = current_item
+                            item = current_item
+                        break
+
+                    rejected_item_names.append(current_item["name"])
+                    if test_offline or slot_tries >= 2 or replacements_used >= max_replacements_per_topic:
+                        break
+
+                    slot_tries += 1
+                    replacements_used += 1
+                    keep_names = [it["name"] for pos, it in enumerate(items) if pos != (idx - 1)]
+                    log(
+                        f"  [SWAP ITEM] #{current_item['rank']} '{current_item['name']}' had no verified media — "
+                        f"requesting a more iconic replacement ({replacements_used}/{max_replacements_per_topic})..."
                     )
-                    media = fetch_best_visual_media(
-                        item["search_queries"],
-                        media_dir,
-                        used_urls=attempt_used_urls,
-                        pixabay_api_key=pixabay_key,
-                        pexels_api_key=pexels_key,
-                        required_subject=item["name"],
-                        alternate_names=alt_names,
-                        must_match_terms=item.get("must_match_terms"),
-                        forbidden_terms=item.get("forbidden_terms"),
-                        topic_context=listicle["chosen_topic"],
+                    replacement = _replace_missing_listicle_item_with_gemini(
+                        listicle["chosen_topic"],
+                        current_item,
+                        keep_names=keep_names,
+                        rejected_names=rejected_item_names,
+                        api_key=api_key,
                     )
-                else:
-                    media = _generate_fallback_backdrop(media_dir / f"offline_bg_{idx:02d}.png", width, height, idx)
+                    if not replacement:
+                        break
+                    current_item = replacement
 
                 if not media:
                     missing_item = item
                     log(
-                        f"  [ABORT TOPIC] Item #{item['rank']} '{item['name']}' has NO exact-match video or high-res image. "
-                        f"Refusing to render a dark/blurred background — restarting AFRESH with a new topic!"
+                        f"  [ABORT TOPIC] Item #{item['rank']} '{item['name']}' has NO exact-match video or high-res image "
+                        f"even after replacement. Refusing to render a dark/blurred background — restarting AFRESH with a new topic!"
                     )
                     break
 
