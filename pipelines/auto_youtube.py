@@ -241,8 +241,8 @@ def _gemini_models() -> tuple[str, ...]:
     )
 
 
-def _make_genai_client(api_key: str, timeout_ms: int = 45000) -> Any:
-    """Create a Gemini client with a strict per-request HTTP timeout so a stalled call never hangs the job."""
+def _make_genai_client(api_key: str, timeout_ms: int = 30000) -> Any:
+    """Create a Gemini client with a per-request HTTP timeout (backed by our daemon-thread hard cap)."""
     from google import genai
     from google.genai import types
 
@@ -250,6 +250,47 @@ def _make_genai_client(api_key: str, timeout_ms: int = 45000) -> Any:
         return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
     except Exception:
         return genai.Client(api_key=api_key)
+
+
+def _generate_content_with_timeout(
+    client: Any,
+    model_name: str,
+    contents: str,
+    config: Any,
+    timeout_sec: float = 35.0,
+    label: str = "request",
+) -> Any:
+    """Run client.models.generate_content in a daemon thread with a HARD wall-clock timeout.
+
+    Guarantees a stalled Gemini socket or SDK retry loop can NEVER hang GitHub Actions past `timeout_sec`.
+    """
+    import threading
+    import time
+
+    log(f"  [gemini] calling {label} ({model_name}, max {timeout_sec:.0f}s)...")
+    t0 = time.monotonic()
+    box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["resp"] = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            box["err"] = exc
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join(timeout=timeout_sec)
+    elapsed = time.monotonic() - t0
+    if th.is_alive():
+        raise TimeoutError(f"Gemini {label} timed out after {timeout_sec:.0f}s on {model_name}")
+    if "err" in box:
+        raise box["err"]
+    log(f"  [gemini] {label} completed in {elapsed:.1f}s ({model_name})")
+    return box.get("resp")
 
 
 def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str, test_offline: bool) -> str:
@@ -284,17 +325,22 @@ def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str,
             )
             for model_name in _gemini_models():
                 try:
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(response_mime_type="application/json"),
+                    resp = _generate_content_with_timeout(
+                        client,
+                        model_name,
+                        prompt,
+                        types.GenerateContentConfig(response_mime_type="application/json"),
+                        timeout_sec=25.0,
+                        label="topic",
                     )
                     candidate = re.sub(r"\s+", " ", str(_parse_json_object(resp.text or "").get("topic") or "")).strip()
                     norm_c = re.sub(r"[^a-z0-9]+", " ", candidate.lower()).strip()
                     if candidate and len(candidate) >= 12 and norm_c not in used_norm:
                         return candidate
                 except Exception as exc:
-                    if "404" in str(exc) or "NOT_FOUND" in str(exc):
+                    err_s = str(exc)
+                    log(f"  [topic] {model_name} failed ({err_s[:100]})")
+                    if isinstance(exc, TimeoutError) or "404" in err_s or "NOT_FOUND" in err_s or "no longer available" in err_s:
                         continue
                     break
         except Exception as exc:
@@ -379,12 +425,15 @@ Return ONLY valid JSON (no markdown fences, no commentary):
     for model_name in _gemini_models():
         for attempt in range(1, 3):
             try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
+                resp = _generate_content_with_timeout(
+                    client,
+                    model_name,
+                    prompt,
+                    types.GenerateContentConfig(
                         response_mime_type="application/json",
                     ),
+                    timeout_sec=40.0,
+                    label=f"script#{attempt}",
                 )
                 data = _parse_json_object(resp.text or "")
                 chapters = data.get("chapters") or []
@@ -395,7 +444,7 @@ Return ONLY valid JSON (no markdown fences, no commentary):
                 err_str = str(exc)
                 last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
                 log(f"  [script] retry after error: {last_err}")
-                if "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
+                if isinstance(exc, TimeoutError) or "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
                     break
 
     raise RuntimeError(f"Script generation failed: {last_err}")
@@ -610,12 +659,15 @@ Return ONLY valid JSON (no markdown fences, no commentary):
     for model_name in _gemini_models():
         for attempt in range(1, 3):
             try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
+                resp = _generate_content_with_timeout(
+                    client,
+                    model_name,
+                    prompt,
+                    types.GenerateContentConfig(
                         response_mime_type="application/json",
                     ),
+                    timeout_sec=35.0,
+                    label=f"listicle#{attempt}",
                 )
                 data = _parse_json_object(resp.text or "")
                 normalized = _normalize_listicle(data, topic)
@@ -624,7 +676,7 @@ Return ONLY valid JSON (no markdown fences, no commentary):
                 err_str = str(exc)
                 last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
                 log(f"  [listicle] retry after error: {last_err}")
-                if "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
+                if isinstance(exc, TimeoutError) or "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
                     break
 
     raise RuntimeError(f"Listicle generation failed: {last_err}")
@@ -661,10 +713,13 @@ Check every single item:
 
 Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schema (include `must_match_terms`, `forbidden_terms`, `visual_cue`, `on_screen_text`, `sfx_cue`, `search_queries`). If everything is already accurate, return {{"ok": true, "items": []}}."""
     try:
-        resp = client.models.generate_content(
-            model=model_name,
-            contents=audit_prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        resp = _generate_content_with_timeout(
+            client,
+            model_name,
+            audit_prompt,
+            types.GenerateContentConfig(response_mime_type="application/json"),
+            timeout_sec=25.0,
+            label="audit",
         )
         verdict = _parse_json_object(resp.text or "")
         revised = verdict.get("items") or []
@@ -717,10 +772,13 @@ Return ONLY valid JSON:
     client = _make_genai_client(api_key)
     for model_name in _gemini_models():
         try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            resp = _generate_content_with_timeout(
+                client,
+                model_name,
+                prompt,
+                types.GenerateContentConfig(response_mime_type="application/json"),
+                timeout_sec=25.0,
+                label="replace_item",
             )
             raw = _parse_json_object(resp.text or "")
             name = re.sub(r"\s+", " ", str(raw.get("name") or "")).strip()[:36]
