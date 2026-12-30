@@ -51,9 +51,9 @@ PEXELS_IMAGE_URL = "https://api.pexels.com/v1/search"
 FREESOUND_SEARCH_URL = "https://freesound.org/apiv2/search/text/"
 
 USER_AGENT = "DocuStreamStudio/1.1 (https://github.com/docustream-studio; open-media-fetcher)"
-REQUEST_TIMEOUT_SEC = 18
-MAX_VIDEO_BYTES = 120 * 1024 * 1024
-MAX_IMAGE_BYTES = 25 * 1024 * 1024
+REQUEST_TIMEOUT_SEC = 8
+MAX_VIDEO_BYTES = 35 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_SFX_DURATION_SEC = 15.0
 
@@ -983,34 +983,46 @@ def search_open_visual_media(
     pexels_api_key: str = "",
     space_mode: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch Wikimedia, NASA, Pixabay, Pexels & Wikipedia media ordered videos-first."""
+    """Fetch Wikimedia, NASA, Pixabay, Pexels & Wikipedia media in parallel, ordered videos-first."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     pixa_key = (pixabay_api_key or os.getenv("PIXABAY_API_KEY", "")).strip()
     pex_key = (pexels_api_key or os.getenv("PEXELS_API_KEY", "")).strip()
     use_space = is_space_topic(query) if space_mode is None else space_mode
 
-    wiki_videos = search_wikimedia_media(query, "video", limit=limit_per_bucket)
-    pixabay_videos = search_pixabay_media(query, "video", pixa_key, limit=limit_per_bucket) if pixa_key else []
-    pexels_videos = search_pexels_media(query, "video", pex_key, limit=limit_per_bucket) if pex_key else []
-    nasa_videos = search_nasa_media(query, "video", limit=limit_per_bucket) if use_space else []
+    tasks: list[Any] = [
+        lambda: search_wikimedia_media(query, "video", limit=limit_per_bucket),
+        lambda: search_wikipedia_lead_image(query, limit=3),
+        lambda: search_wikimedia_media(query, "image", limit=limit_per_bucket),
+    ]
+    if pixa_key:
+        tasks.append(lambda: search_pixabay_media(query, "video", pixa_key, limit=limit_per_bucket))
+        tasks.append(lambda: search_pixabay_media(query, "image", pixa_key, limit=limit_per_bucket))
+    if pex_key:
+        tasks.append(lambda: search_pexels_media(query, "video", pex_key, limit=limit_per_bucket))
+        tasks.append(lambda: search_pexels_media(query, "image", pex_key, limit=limit_per_bucket))
+    if use_space:
+        tasks.append(lambda: search_nasa_media(query, "video", limit=limit_per_bucket))
+        tasks.append(lambda: search_nasa_media(query, "image", limit=limit_per_bucket))
 
-    wiki_lead_images = search_wikipedia_lead_image(query, limit=3)
-    wiki_images = search_wikimedia_media(query, "image", limit=limit_per_bucket)
-    pixabay_images = search_pixabay_media(query, "image", pixa_key, limit=limit_per_bucket) if pixa_key else []
-    pexels_images = search_pexels_media(query, "image", pex_key, limit=limit_per_bucket) if pex_key else []
-    nasa_images = search_nasa_media(query, "image", limit=limit_per_bucket) if use_space else []
+    collected: list[dict[str, Any]] = []
+    pool = ThreadPoolExecutor(max_workers=min(6, len(tasks)))
+    try:
+        futs = [pool.submit(fn) for fn in tasks]
+        try:
+            for fut in as_completed(futs, timeout=16):
+                try:
+                    res = fut.result()
+                    if res:
+                        collected.extend(res)
+                except Exception:
+                    continue
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
-    return rank_visual_results_videos_first(
-        wiki_videos
-        + pixabay_videos
-        + pexels_videos
-        + nasa_videos
-        + wiki_lead_images
-        + wiki_images
-        + pixabay_images
-        + pexels_images
-        + nasa_images,
-        space_mode=use_space,
-    )
+    return rank_visual_results_videos_first(collected, space_mode=use_space)
 
 
 def search_open_sfx(query: str, freesound_api_key: str = "", limit: int = 6) -> list[dict[str, Any]]:
@@ -1023,7 +1035,7 @@ def search_open_sfx(query: str, freesound_api_key: str = "", limit: int = 6) -> 
     return items
 
 
-def _download_file(url: str, dest: Path, max_bytes: int) -> Path:
+def _download_file(url: str, dest: Path, max_bytes: int, deadline: float | None = None) -> Path:
     import time
     from urllib.error import HTTPError
 
@@ -1037,12 +1049,21 @@ def _download_file(url: str, dest: Path, max_bytes: int) -> Path:
 
     last_err: Exception | None = None
     for attempt in range(2):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"Download budget exceeded for {url}")
         try:
             req = Request(url, headers=headers)
-            with urlopen(req, timeout=30) as resp:
+            with urlopen(req, timeout=15) as resp:
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    raise ValueError(f"File Content-Length {cl} exceeds limit {max_bytes}")
                 total = 0
                 with open(dest, "wb") as fh:
                     while True:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            fh.close()
+                            dest.unlink(missing_ok=True)
+                            raise TimeoutError(f"Download stalled past budget for {url}")
                         chunk = resp.read(65536)
                         if not chunk:
                             break
@@ -1060,17 +1081,43 @@ def _download_file(url: str, dest: Path, max_bytes: int) -> Path:
             last_err = exc
             dest.unlink(missing_ok=True)
             if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
-                time.sleep(1.2)
+                if deadline is not None and time.monotonic() + 1.5 >= deadline:
+                    raise
+                time.sleep(1.0)
                 continue
+            raise
+        except TimeoutError:
             raise
         except Exception as exc:
             last_err = exc
             dest.unlink(missing_ok=True)
             if attempt == 0:
-                time.sleep(0.5)
+                if deadline is not None and time.monotonic() + 1.0 >= deadline:
+                    raise
+                time.sleep(0.4)
                 continue
             raise
     raise last_err or RuntimeError(f"Failed to download {url}")
+
+
+def _is_valid_video_file(path: Path) -> bool:
+    """Confirm a downloaded video file has a valid readable video stream (prevents -stream_loop hangs)."""
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type,width,height",
+                "-of", "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return res.returncode == 0 and "video" in res.stdout.strip().lower()
+    except Exception:
+        return True  # if ffprobe is unavailable locally, don't falsely reject
 
 
 def fetch_best_visual_media(
@@ -1084,17 +1131,24 @@ def fetch_best_visual_media(
     must_match_terms: list[str] | None = None,
     forbidden_terms: list[str] | None = None,
     topic_context: str = "",
+    max_budget_sec: float = 40.0,
 ) -> dict[str, Any] | None:
-    """Download the best EXACT-MATCH visual for `required_subject`.
+    """Download the best EXACT-MATCH visual for `required_subject` within a strict time budget.
 
     Strategy:
-      1. Search all provided queries across video & image sources (NASA only for space topics).
+      1. Search all provided queries in parallel across video & image sources (NASA only for space topics).
       2. STRICTLY filter EVERY candidate with `score_media_relevance` against its own metadata.
       3. Pick the highest-scoring EXACT-MATCH VIDEO first.
       4. If NO video passes the exact-match gate, switch cleanly to the highest-scoring
          EXACT-MATCH high-resolution IMAGE (Wikipedia lead photo / Wikimedia / Pixabay / Pexels).
-      5. Never return an unrelated stock or NASA video just because it is a video!
+      5. Never return an unrelated stock or NASA video, and never hang past `max_budget_sec`!
     """
+    import time
+
+    started = time.monotonic()
+    search_deadline = started + min(22.0, max_budget_sec * 0.55)
+    total_deadline = started + max_budget_sec
+
     used = used_urls if used_urls is not None else set()
     subject = (required_subject or (queries[0] if queries else "")).strip()
     space_mode = is_space_topic(f"{subject} {topic_context}")
@@ -1115,14 +1169,20 @@ def fetch_best_visual_media(
     reject_reasons: dict[str, int] = {}
     dl_errors: list[str] = []
 
-    for q in ordered_queries[:4]:
-        found = search_open_visual_media(
-            q,
-            limit_per_bucket=6,
-            pixabay_api_key=pixabay_api_key,
-            pexels_api_key=pexels_api_key,
-            space_mode=space_mode,
-        )
+    for q in ordered_queries[:3]:
+        if time.monotonic() >= search_deadline:
+            break
+        try:
+            found = search_open_visual_media(
+                q,
+                limit_per_bucket=6,
+                pixabay_api_key=pixabay_api_key,
+                pexels_api_key=pexels_api_key,
+                space_mode=space_mode,
+            )
+        except Exception as exc:
+            dl_errors.append(f"search:{str(exc)[:50]}")
+            continue
         for item in found:
             url = item["url"]
             if url in used or url in seen_urls:
@@ -1147,15 +1207,21 @@ def fetch_best_visual_media(
             else:
                 verified_images.append(enriched)
 
-        # Early stop only when we already have a strong exact-match video!
+        # Early stop when we already have a strong exact-match video OR exact Wikipedia photo + another image
         if any(v["relevance_score"] >= 0.80 for v in verified_videos):
+            break
+        if any(im["source"] == "wikipedia" and im["relevance_score"] >= 0.80 for im in verified_images) and len(verified_images) >= 2 and q != ordered_queries[0]:
             break
 
     ranked = rank_visual_results_videos_first(verified_videos, space_mode=space_mode) + rank_visual_results_videos_first(
         verified_images, space_mode=space_mode
     )
 
+    dl_attempts = 0
+    max_dl_attempts = 5
     for item in ranked:
+        if dl_attempts >= max_dl_attempts or time.monotonic() >= total_deadline:
+            break
         url = item["url"]
         if url in used:
             continue
@@ -1165,6 +1231,9 @@ def fetch_best_visual_media(
             candidate_urls.append(fb_url)
         max_b = MAX_VIDEO_BYTES if item["media_type"] == "video" else MAX_IMAGE_BYTES
         for try_url in candidate_urls:
+            if dl_attempts >= max_dl_attempts or time.monotonic() >= total_deadline:
+                break
+            dl_attempts += 1
             ext = Path(urlparse(try_url).path).suffix.lower()
             if item["media_type"] == "video":
                 if ext not in (".mp4", ".webm", ".ogv", ".mov"):
@@ -1175,7 +1244,10 @@ def fetch_best_visual_media(
             digest = hashlib.sha1(try_url.encode()).hexdigest()[:12]
             dest = out_dir / f"{item['source']}_{item['media_type']}_{digest}{ext}"
             try:
-                _download_file(try_url, dest, max_bytes=max_b)
+                _download_file(try_url, dest, max_bytes=max_b, deadline=total_deadline)
+                if item["media_type"] == "video" and not _is_valid_video_file(dest):
+                    dest.unlink(missing_ok=True)
+                    raise RuntimeError("Invalid or unreadable video stream")
                 used.add(url)
                 used.add(try_url)
                 return {
@@ -1189,9 +1261,13 @@ def fetch_best_visual_media(
                 dl_errors.append(f"{item['source']}:{str(exc)[:60]}")
 
     # Last precision retry: direct exact Wikipedia lead photograph for alternate canonical names
-    if subject:
+    if subject and time.monotonic() < total_deadline:
         for wiki_q in list(dict.fromkeys([subject] + [a for a in (alternate_names or []) if a])):
+            if time.monotonic() >= total_deadline:
+                break
             for item in search_wikipedia_lead_image(wiki_q, limit=4):
+                if time.monotonic() >= total_deadline:
+                    break
                 url = item["url"]
                 if url in used:
                     continue
@@ -1212,13 +1288,15 @@ def fetch_best_visual_media(
                 if fb_url and fb_url not in candidate_urls and fb_url not in used:
                     candidate_urls.append(fb_url)
                 for try_url in candidate_urls:
+                    if time.monotonic() >= total_deadline:
+                        break
                     ext = Path(urlparse(try_url).path).suffix.lower()
                     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
                         ext = ".jpg"
                     digest = hashlib.sha1(try_url.encode()).hexdigest()[:12]
                     dest = out_dir / f"wikipedia_image_{digest}{ext}"
                     try:
-                        _download_file(try_url, dest, max_bytes=MAX_IMAGE_BYTES)
+                        _download_file(try_url, dest, max_bytes=MAX_IMAGE_BYTES, deadline=total_deadline)
                         used.add(url)
                         used.add(try_url)
                         return {
@@ -1233,9 +1311,10 @@ def fetch_best_visual_media(
                     except Exception as exc:
                         dl_errors.append(f"wiki_retry:{str(exc)[:60]}")
 
+    elapsed = time.monotonic() - started
     top_reasons = sorted(reject_reasons.items(), key=lambda kv: -kv[1])[:3]
     print(
-        f"    [media-diag] '{subject}': candidates_seen={len(seen_urls)} "
+        f"    [media-diag] '{subject}' ({elapsed:.1f}s): candidates_seen={len(seen_urls)} "
         f"verified_vid={len(verified_videos)} verified_img={len(verified_images)} "
         f"rejected={rejected_count} top_reject={top_reasons} dl_errors={dl_errors[:3]}",
         flush=True,

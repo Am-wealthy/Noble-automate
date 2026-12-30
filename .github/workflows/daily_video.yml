@@ -73,7 +73,7 @@ concurrency:
 jobs:
   build-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -115,6 +115,7 @@ jobs:
 
       - name: Run YouTube automation pipeline
         env:
+          PYTHONUNBUFFERED: "1"
           VIDEO_FORMAT: ${{ inputs.format || 'short' }}
           TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
           BGM_TRACK: ${{ inputs.bgm_track || 'auto' }}

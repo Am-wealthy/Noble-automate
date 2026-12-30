@@ -134,6 +134,7 @@ LISTICLE_INTRO_SEC = 2.0   # 0:00 - 0:02 exact intro hook (always first)
 LISTICLE_ITEM_SEC = 5.0    # 0:02 - 0:27 five countdown items x 5s each
 LISTICLE_OUTRO_SEC = 3.0   # 0:27 - 0:30 outro (no extra SFX or cards after outro)
 MAX_TOPIC_ATTEMPTS = 5     # restart fresh with a new topic if any item lacks exact video/image
+MAX_SHORT_WALL_SEC = 420.0 # 7-minute hard fetch/retry budget so GitHub Actions never hangs 45m
 DEFAULT_HISTORY_PATH = REPO_ROOT / "output_history" / "history.json"
 
 
@@ -240,6 +241,17 @@ def _gemini_models() -> tuple[str, ...]:
     )
 
 
+def _make_genai_client(api_key: str, timeout_ms: int = 45000) -> Any:
+    """Create a Gemini client with a strict per-request HTTP timeout so a stalled call never hangs the job."""
+    from google import genai
+    from google.genai import types
+
+    try:
+        return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+    except Exception:
+        return genai.Client(api_key=api_key)
+
+
 def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str, test_offline: bool) -> str:
     """Pick a completely fresh, interesting topic never used in prior runs."""
     used_norm = {re.sub(r"[^a-z0-9]+", " ", t.lower()).strip() for t in history.get("used_topics", []) + history.get("used_titles", [])}
@@ -248,10 +260,9 @@ def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str,
     # Try Gemini fresh topic invention first during real runs so videos stay endlessly diverse!
     if api_key and not test_offline:
         try:
-            from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=api_key)
+            client = _make_genai_client(api_key)
             avoid = "\n".join(f"- {t}" for t in history.get("used_topics", [])[-25:]) or "- (none yet)"
             if video_format == "short":
                 style_hint = (
@@ -328,7 +339,7 @@ def generate_script_with_gemini(
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing. Add it in GitHub Settings -> Secrets and variables -> Actions.")
 
-    client = genai.Client(api_key=api_key)
+    client = _make_genai_client(api_key)
     prompt = f"""Write ONE completely original Long-Form educational YouTube script strictly about: "{topic}"
 
 Include all of these (do not skip any):
@@ -533,7 +544,7 @@ def generate_visual_listicle_with_gemini(
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing. Add it in GitHub Settings -> Secrets and variables -> Actions.")
 
-    client = genai.Client(api_key=api_key)
+    client = _make_genai_client(api_key)
     avoid_block = ""
     if avoid_items:
         avoid_list = ", ".join(dict.fromkeys(x for x in avoid_items[-40:] if x))
@@ -703,7 +714,7 @@ Return ONLY valid JSON:
   "search_queries": ["canonical_name", "canonical_name photo", "canonical_name landmark"],
   "sfx_cue": "{missing_item.get('sfx_cue') or 'whoosh'}"
 }}"""
-    client = genai.Client(api_key=api_key)
+    client = _make_genai_client(api_key)
     for model_name in _gemini_models():
         try:
             resp = client.models.generate_content(
@@ -1099,6 +1110,7 @@ def _render_listicle_visual_card(
     )
 
     if is_video:
+        # Guard against corrupted/0-frame downloads causing -stream_loop -1 to spin forever
         inputs = ["-stream_loop", "-1", "-i", str(media_path)]
         v_chain = (
             f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
@@ -1151,7 +1163,7 @@ def _render_listicle_visual_card(
             "-t", f"{safe_dur:.3f}",
             str(out_mp4),
         ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=120)
     return keep_source_audio
 
 
@@ -1243,6 +1255,7 @@ def _mux_visual_short_with_bgm_and_sfx(
                 str(out_mp4),
             ],
             check=True,
+            timeout=120,
         )
     finally:
         list_file.unlink(missing_ok=True)
@@ -1267,6 +1280,7 @@ def _generate_fallback_backdrop(out_png: Path, width: int, height: int, scene_in
             "-frames:v", "1", str(out_png),
         ],
         check=True,
+        timeout=30,
     )
     return {"path": str(out_png), "media_type": "image", "source": "fallback_bg", "url": ""}
 
@@ -1417,7 +1431,7 @@ def _render_scene_segment(
         "-t", f"{safe_dur:.3f}",
         str(out_mp4),
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=180)
 
 
 def _concat_segments(segments: list[Path], out_mp4: Path) -> None:
@@ -1441,6 +1455,7 @@ def _concat_segments(segments: list[Path], out_mp4: Path) -> None:
                 str(out_mp4),
             ],
             check=True,
+            timeout=300,
         )
     finally:
         list_file.unlink(missing_ok=True)
@@ -1458,6 +1473,7 @@ def _create_thumbnail(out_png: Path, title_words: str, source_video: Path) -> No
                 str(raw_frame),
             ],
             check=True,
+            timeout=30,
         )
         from PIL import Image, ImageDraw, ImageFont
 
@@ -1628,6 +1644,9 @@ def run_visual_short_pipeline(
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
     freesound_key = os.getenv("FREESOUND_API_KEY", "").strip()
 
+    import time
+
+    fetch_deadline = time.monotonic() + MAX_SHORT_WALL_SEC
     excluded_topics = list(history.get("used_topics", []))
     tried_topics: list[str] = []
     max_attempts = 1 if (dry_run or test_offline) else MAX_TOPIC_ATTEMPTS
@@ -1644,6 +1663,9 @@ def run_visual_short_pipeline(
         item_media_list: list[dict[str, Any]] = []
 
         for attempt in range(1, max_attempts + 1):
+            if not (dry_run or test_offline) and time.monotonic() >= fetch_deadline:
+                log(f"  [BUDGET] Hit {MAX_SHORT_WALL_SEC:.0f}s wall-clock budget — stopping topic retries cleanly.")
+                break
             attempt_topic = topic if (attempt == 1 and topic) else _pick_unique_topic(
                 "short", {**history, "used_topics": excluded_topics}, api_key, test_offline
             )
