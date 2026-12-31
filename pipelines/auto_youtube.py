@@ -143,11 +143,13 @@ LONGFORM_BGM_DB = -24  # subtle bed strictly inside -22 dB to -26 dB with gentle
 FPS = 30
 XFADE_COMP_SEC = 0.0  # concat pipeline keeps exact scene-locked audio duration
 
-LISTICLE_INTRO_SEC = 2.0        # minimum intro slot; extends smoothly so voice + 2s clean hold fit cleanly
-LISTICLE_ITEM_SEC = 5.5         # comfortable pacing for 10-14 spoken words (no hard cuts)
-LISTICLE_OUTRO_SEC = 2.0        # separate 1.5-2.0s CTA end-card beat (zero collision with last item caption)
-VIEW_HOLD_AFTER_VOICE_SEC = 2.0 # clean text-free visual hold after voiceover finishes reading a card
-SHORT_VOICE_LEAD_PAD_SEC = 0.12 # tiny clean lead-in before voiceover starts on each card
+LISTICLE_INTRO_SEC = 2.4        # clean opening topic banner
+LISTICLE_NAME_CARD_SEC = 1.8    # pure black screen showing only the place rank & name before its visual
+LISTICLE_INFO_HIDE_SEC = 3.5    # brief info text on the video/image disappears at exactly 3.5 seconds
+LISTICLE_ITEM_SEC = 5.5         # 3.5s info text + 2.0s completely clean unobstructed visual
+LISTICLE_OUTRO_SEC = 2.2        # clean black closing CTA card (zero collision, zero post-outro SFX)
+VIEW_HOLD_AFTER_VOICE_SEC = 2.0 # clean text-free visual hold
+SHORT_VOICE_LEAD_PAD_SEC = 0.12 # reserved for long-form / voice helpers
 VALID_SUBJECT_TYPES = ("real_photo", "drone", "macro", "diagram", "map")
 DEFAULT_VISUAL_FORBIDDEN_TERMS = (
     "watercolor",
@@ -321,9 +323,10 @@ def _generate_json_with_resilience(
     prompt: str,
     *,
     label: str,
-    timeout_sec: float = 35.0,
+    timeout_sec: float = 50.0,
+    min_call_timeout_sec: float = 20.0,
     max_rounds: int = 3,
-    wall_budget_sec: float = 150.0,
+    wall_budget_sec: float = 240.0,
     preferred_model: str | None = None,
     validate_fn: Any = None,
 ) -> tuple[Any, str]:
@@ -337,22 +340,26 @@ def _generate_json_with_resilience(
     errors: list[str] = []
     started = time.monotonic()
     cfg = types.GenerateContentConfig(response_mime_type="application/json")
+    budget_exhausted = False
 
     for round_idx in range(1, max_rounds + 1):
         live_models = [m for m in models if m not in dead_models]
-        if not live_models:
+        if not live_models or budget_exhausted:
             break
         round_had_transient = False
 
         for model_idx, model_name in enumerate(live_models):
-            remaining = wall_budget_sec - (time.monotonic() - started)
-            if remaining <= 3.0:
-                errors.append(f"wall budget exhausted ({wall_budget_sec:.0f}s)")
-                raise RuntimeError(f"{label} generation failed: {'; '.join(errors[-3:])}")
-            call_timeout = min(timeout_sec, max(5.0, remaining))
-
             # Retry once immediately on malformed JSON/validation error, NOT on 503/timeout (rotate immediately).
             for parse_try in range(1, 3):
+                remaining = wall_budget_sec - (time.monotonic() - started)
+                if remaining < min_call_timeout_sec:
+                    log(
+                        f"  [{label}] stopping before {model_name} (r{round_idx}): "
+                        f"only {max(0.0, remaining):.0f}s left in {wall_budget_sec:.0f}s budget"
+                    )
+                    budget_exhausted = True
+                    break
+                call_timeout = min(timeout_sec, remaining)
                 try:
                     resp = _generate_content_with_timeout(
                         client,
@@ -380,27 +387,39 @@ def _generate_json_with_resilience(
                         # Brief jitter before trying the next model so we rotate off overloaded endpoints quickly.
                         if model_idx < len(live_models) - 1:
                             sleep_s = round(0.8 + random.uniform(0.2, 0.9), 2)
-                            time.sleep(min(sleep_s, max(0.0, wall_budget_sec - (time.monotonic() - started) - 2.0)))
+                            left = wall_budget_sec - (time.monotonic() - started) - min_call_timeout_sec
+                            if left > 0:
+                                time.sleep(min(sleep_s, left))
                         break
 
                     # Validation / JSON parse error: retry once on same model, then rotate.
                     if parse_try == 2:
                         break
+            if budget_exhausted:
+                break
 
-        if round_idx < max_rounds and round_had_transient:
+        if not budget_exhausted and round_idx < max_rounds and round_had_transient:
             remaining = wall_budget_sec - (time.monotonic() - started)
             backoff_s = min(12.0, (2.0 * (2 ** (round_idx - 1))) + random.uniform(0.4, 1.4))
-            if remaining > backoff_s + 5.0:
+            if remaining > backoff_s + min_call_timeout_sec:
                 log(f"  [{label}] all models busy (503/429/timeout); waiting {backoff_s:.1f}s before round {round_idx + 1}/{max_rounds}...")
                 time.sleep(backoff_s)
             else:
                 break
 
-    summary = errors[-1] if errors else "no available Gemini models"
+    if errors:
+        # Keep the latest error per model (up to 4) so root causes across models stay visible.
+        latest_by_model: dict[str, str] = {}
+        for err in errors:
+            model_key = err.split(" (", 1)[0]
+            latest_by_model[model_key] = err
+        summary = " | ".join(list(latest_by_model.values())[-4:])
+    else:
+        summary = "no available Gemini models"
     raise RuntimeError(f"{label} generation failed after {max_rounds} rounds: {summary}")
 
 
-def _make_genai_client(api_key: str, timeout_ms: int = 30000) -> Any:
+def _make_genai_client(api_key: str, timeout_ms: int = 65000) -> Any:
     """Create a Gemini client with a per-request HTTP timeout (backed by our daemon-thread hard cap)."""
     from google import genai
     from google.genai import types
@@ -608,9 +627,9 @@ Return ONLY valid JSON (no markdown fences, no commentary):
             client,
             prompt,
             label="script",
-            timeout_sec=40.0,
+            timeout_sec=50.0,
             max_rounds=3,
-            wall_budget_sec=150.0,
+            wall_budget_sec=240.0,
             validate_fn=_validate_script,
         )
         log(f"  [script] generated with {used_model}")
@@ -803,12 +822,14 @@ def _merge_forbidden_terms(raw_terms: Any) -> list[str]:
     return merged[:18]
 
 
-def _check_complete_sentence(text: str, field_name: str) -> str:
+def _check_complete_sentence(text: str, field_name: str, *, auto_period: bool = False) -> str:
     clean = re.sub(r"\s+", " ", str(text or "")).strip()
     if not clean:
         raise ValueError(f"{field_name} is empty.")
     if clean[-1] not in ".?!":
-        raise ValueError(f"{field_name} must end with terminal punctuation (., ?, !): {clean!r}")
+        if not auto_period:
+            raise ValueError(f"{field_name} must end with terminal punctuation (., ?, !): {clean!r}")
+        clean = f"{clean}."
     last_word = re.sub(r"[^a-zA-Z]+$", "", clean[:-1].strip().split()[-1]).lower() if clean[:-1].strip() else ""
     if not last_word or last_word in DANGLING_END_WORDS:
         raise ValueError(f"{field_name} ends on dangling word {last_word!r}: {clean!r}")
@@ -932,9 +953,9 @@ Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commen
             client,
             prompt,
             label="listicle",
-            timeout_sec=35.0,
+            timeout_sec=50.0,
             max_rounds=3,
-            wall_budget_sec=150.0,
+            wall_budget_sec=240.0,
             validate_fn=lambda data: _normalize_listicle(data, topic, strict=True),
         )
         log(f"  [listicle] generated with {used_model} ({len(normalized['items'])} items, {normalized['total_spoken_words']} words)")
@@ -1090,7 +1111,7 @@ def _normalize_listicle(data: dict[str, Any], topic: str, *, strict: bool = Fals
         tts_text = _check_complete_sentence(tts_raw, f"item[{idx}].tts_text")
 
         item_wc = _count_words(tts_text)
-        if strict and (item_wc < 7 or item_wc > 18):
+        if strict and (item_wc < 5 or item_wc > 24):
             raise ValueError(f"item[{idx}] spoken word count {item_wc} out of safe range (target 10-14): {tts_text!r}")
 
         visual_query = re.sub(r"\s+", " ", str(raw.get("visual_query") or raw.get("visual_cue") or label)).strip()[:95]
@@ -1165,10 +1186,10 @@ def _normalize_listicle(data: dict[str, Any], topic: str, *, strict: bool = Fals
         hook_st = items_out[-1]["subject_type"]
         hook_forbid = list(DEFAULT_VISUAL_FORBIDDEN_TERMS)
 
-    hook_cap = _check_complete_sentence(hook_cap_raw, "hook.caption_text")
-    hook_tts = _check_complete_sentence(hook_tts_raw, "hook.tts_text")
+    hook_cap = _check_complete_sentence(hook_cap_raw, "hook.caption_text", auto_period=True)
+    hook_tts = _check_complete_sentence(hook_tts_raw, "hook.tts_text", auto_period=True)
     hook_wc = _count_words(hook_tts)
-    if strict and (hook_wc < 3 or hook_wc > 10):
+    if strict and (hook_wc < 3 or hook_wc > 16):
         raise ValueError(f"hook spoken word count {hook_wc} out of range (target 4-7): {hook_tts!r}")
 
     raw_cta = data.get("cta")
@@ -1186,7 +1207,7 @@ def _normalize_listicle(data: dict[str, Any], topic: str, *, strict: bool = Fals
     cta_tts = _check_complete_sentence(cta_tts_raw, "cta.tts_text")
 
     total_spoken_words = _count_words(hook_tts) + sum(_count_words(it["tts_text"]) for it in items_out) + _count_words(cta_tts)
-    if strict and (total_spoken_words < 45 or total_spoken_words > 140):
+    if strict and (total_spoken_words < 35 or total_spoken_words > 175):
         raise ValueError(f"total spoken word count {total_spoken_words} outside safe Short range (target 85-125).")
 
     intro_raw = str(title).upper()
@@ -1431,32 +1452,72 @@ def _build_safe_zone_drawtext_filters(
         )
 
     if card_type == "intro":
-        # 0.0s - 2.0s ONLY: hook title banner is NEVER persistent behind items #5-#1!
+        # Opening topic banner ONLY (never persistent behind items #5-#1!)
         _add_line(f"TOP {total_items}", y_px=450, fontsize=44, fontcolor="0xFACC15", bold=True, fade_in_start=0.0, fade_in_dur=0.22)
         intro_lines = [ln.strip() for ln in str(title or "").splitlines() if ln.strip()]
         if len(intro_lines) == 1:
             intro_lines = _wrap_text_lines(intro_lines[0], max_chars=22, max_lines=2)
         for i, ln in enumerate(intro_lines[:2]):
             _add_line(ln.upper(), y_px=820 + i * 90, fontsize=46 if len(ln) > 20 else 54, fontcolor="white", bold=True, fade_in_start=0.06, fade_in_dur=0.28)
+    elif card_type == "item_title":
+        # Pure black-screen place name card shown BEFORE the video/image of the place
+        _add_line(f"#{rank}", y_px=760, fontsize=74, fontcolor="0xFACC15", bold=True, fade_in_start=0.0, fade_in_dur=0.20)
+        title_upper = re.sub(r"\s+", " ", str(title or "")).strip().upper()
+        title_lines = _wrap_text_lines(title_upper, max_chars=18, max_lines=2)
+        title_size = 46 if max((len(x) for x in title_lines), default=0) > 16 else 56
+        for i, ln in enumerate(title_lines):
+            _add_line(ln, y_px=875 + i * 82, fontsize=title_size, fontcolor="white", bold=True, fade_in_start=0.06, fade_in_dur=0.22)
+    elif card_type == "item_info":
+        # Video/image card: NO rank, NO place name, NO topic banner — ONLY brief info text that disappears at 3.5s!
+        fact_lines = _wrap_text_lines(fact, max_chars=34, max_lines=3)
+        start_y = 1000 if len(fact_lines) <= 2 else 960
+        for i, ln in enumerate(fact_lines):
+            _add_line(ln, y_px=start_y + i * 62, fontsize=32, fontcolor="0xF8FAFC", bold=False, fade_in_start=0.0, fade_in_dur=0.22)
     elif card_type == "item":
-        # Clean overlay rule: NO persistent hook/title banner behind items #5-#1!
-        # Rank Number (#5, #4, ...): x=(w-text_w)/2:y=780
+        # Legacy combined card mode (kept for compatibility)
         _add_line(f"#{rank}", y_px=780, fontsize=64, fontcolor="0xFACC15", bold=True, fade_in_start=0.05, fade_in_dur=0.28)
-        # Item Label: x=(w-text_w)/2:y=880
         title_upper = re.sub(r"\s+", " ", str(title or "")).strip().upper()
         title_size = 38 if len(title_upper) > 22 else (44 if len(title_upper) > 17 else 52)
         _add_line(title_upper, y_px=880, fontsize=title_size, fontcolor="white", bold=True, fade_in_start=0.12, fade_in_dur=0.32)
-        # Exact caption_text (never overwritten by ASR/STT): x=(w-text_w)/2:y=980 (stays <= 1185)
         fact_lines = _wrap_text_lines(fact, max_chars=34, max_lines=3)
         for i, ln in enumerate(fact_lines):
             _add_line(ln, y_px=980 + i * 62, fontsize=30, fontcolor="0xF8FAFC", bold=False, fade_in_start=0.22, fade_in_dur=0.35)
-    else:  # Dedicated CTA end-card beat (1.5-2.0s, zero collision with last item caption)
+    else:  # Dedicated CTA end-card beat (zero collision with last item caption)
         _add_line("FOLLOW FOR MORE", y_px=820, fontsize=58, fontcolor="white", bold=True, fade_in_start=0.05, fade_in_dur=0.25)
         prompt_lines = _wrap_text_lines(subline, max_chars=26, max_lines=3)
         for i, ln in enumerate(prompt_lines):
             _add_line(ln, y_px=940 + i * 62, fontsize=34, fontcolor="0xFACC15", bold=True, fade_in_start=0.18, fade_in_dur=0.30)
 
     return ",".join(filters)
+
+
+def _render_black_title_card(
+    drawtext_filter: str,
+    duration_sec: float,
+    out_mp4: Path,
+    width: int,
+    height: int,
+) -> None:
+    """Render a pure solid black 1080x1920@30fps card matching the H.264/AAC codec params for fast -c:v copy concat."""
+    safe_dur = max(0.8, round(duration_sec, 3))
+    fade_out_st = max(0.15, safe_dur - 0.22)
+    v_chain = (
+        f"[0:v]{drawtext_filter},"
+        f"fade=t=in:st=0:d=0.18,fade=t=out:st={fade_out_st:.3f}:d=0.20,"
+        f"setsar=1,format=yuv420p[vout]"
+    )
+    cmd = [
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={FPS}:d={safe_dur:.3f}",
+        "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={safe_dur:.3f}",
+        "-filter_complex", f"{v_chain};[1:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS[aout]",
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS),
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-t", f"{safe_dur:.3f}",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True, timeout=60)
 
 
 def _render_listicle_visual_card(
@@ -2352,13 +2413,16 @@ def run_visual_short_pipeline(
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     width, height = 1080, 1920
-    chosen_voice, chosen_speed = normalize_voice_and_speed(voice, speed)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     history = _load_history(history_path)
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
     freesound_key = os.getenv("FREESOUND_API_KEY", "").strip()
-    log(f"Short Kokoro voiceover configured: voice={chosen_voice} speed={chosen_speed:.2f} | BGM={LONGFORM_BGM_DB}dB ducked")
+    log(
+        f"Short visual mode (no voiceover): topic({LISTICLE_INTRO_SEC:.1f}s) -> "
+        f"[black name card({LISTICLE_NAME_CARD_SEC:.1f}s) -> clean media({LISTICLE_ITEM_SEC:.1f}s, info hides at {LISTICLE_INFO_HIDE_SEC:.1f}s)] "
+        f"-> outro({LISTICLE_OUTRO_SEC:.1f}s)"
+    )
 
     import time
 
@@ -2528,88 +2592,22 @@ def run_visual_short_pipeline(
         (out_dir / "script.json").write_text(json.dumps(_to_strict_showrunner_json(listicle), indent=2, ensure_ascii=False), encoding="utf-8")
         (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        intro_bg = item_media_list[-1]   # strongest #1 visual opens the 0.0-2.0s hook banner
-        outro_bg = item_media_list[0]    # #5 visual closes the dedicated CTA end-card beat
-
-        # Natural 1.0x Kokoro voiceover per card (NO atempo distortion/glitches!)
-        # After the voiceover reads the exact on-screen text verbatim, the text disappears so viewers get 2.0s clean visual hold!
-        hold_after_vo_sec = 2.0
-        vo_dir = work_dir / "voice_beats"
-        vo_dir.mkdir(parents=True, exist_ok=True)
-
-        def _synth_short_beat(label: str, spoken_txt: str, cap_txt: str, slug: str, hold_sec: float) -> tuple[Path, float, float, float]:
-            wav_path = vo_dir / f"{slug}.wav"
-            if test_offline:
-                tone_dur = 1.4
-                subprocess.run(
-                    [
-                        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                        "-f", "lavfi", "-i", f"sine=frequency=240:duration={tone_dur}",
-                        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_path),
-                    ],
-                    check=True,
-                    timeout=30,
-                )
-                vo_dur = probe_stream_duration(wav_path, "a:0") or tone_dur
-                engine = f"offline-tone({chosen_voice}@{chosen_speed:.2f})"
-            else:
-                _, vo_dur, engine = synthesize_beat_voiceover(
-                    tts_text=spoken_txt,
-                    caption_text=cap_txt,
-                    out_wav=wav_path,
-                    voice=chosen_voice,
-                    speed=chosen_speed,
-                    beat_label=label,
-                    log_fn=log,
-                )
-            # Text stays up while voiceover reads it, then fades out cleanly leaving `hold_sec` of clean visual
-            text_hide_at = round(SHORT_VOICE_LEAD_PAD_SEC + vo_dur + 0.30, 3)
-            card_dur = round(max(1.8, SHORT_VOICE_LEAD_PAD_SEC + vo_dur + hold_sec), 3)
-            log(
-                f"  [short-vo] {label}: voice={chosen_voice} speed={chosen_speed:.2f} "
-                f"speech={vo_dur:.2f}s text_hide={text_hide_at:.2f}s hold={hold_sec:.1f}s card={card_dur:.2f}s [{engine}]"
-            )
-            return wav_path, vo_dur, text_hide_at, card_dur
-
-        # Intro voiceover reads the EXACT topic/title shown on screen verbatim (clear & straight to the point!)
-        intro_topic_text = re.sub(r"\s+", " ", listicle["title"].replace("#Shorts", "").replace("#shorts", "")).strip()
-        if intro_topic_text and intro_topic_text[-1] not in ".?!":
-            intro_spoken = f"{intro_topic_text}."
-        else:
-            intro_spoken = intro_topic_text
-        intro_vo_wav, _, intro_hide_at, intro_dur = _synth_short_beat(
-            "topic-intro",
-            intro_spoken,
-            intro_topic_text,
-            "00_topic_intro",
-            hold_sec=hold_after_vo_sec,
-        )
-
-        # Item cards read the exact clear `caption_text` shown on screen (never ALL-CAPS syllable spelling!)
-        item_vo_info: list[tuple[Path, float, float, float]] = []
-        for idx, item in enumerate(items, start=1):
-            cap_line = item["caption_text"]
-            item_vo_info.append(
-                _synth_short_beat(f"#{item['rank']} {item['label']}", cap_line, cap_line, f"{idx:02d}_item", hold_sec=hold_after_vo_sec)
-            )
-
+        intro_bg = item_media_list[-1]   # strongest #1 visual opens the topic card
         cta_obj = listicle["cta"]
         cta_line = cta_obj["comment_question"] or cta_obj["caption_text"]
-        outro_vo_wav, _, outro_hide_at, outro_dur = _synth_short_beat(
-            "cta",
-            cta_line,
-            cta_line,
-            "99_cta",
-            hold_sec=1.2,
-        )
+
+        intro_dur = LISTICLE_INTRO_SEC
+        name_card_dur = LISTICLE_NAME_CARD_SEC
+        item_media_dur = LISTICLE_ITEM_SEC
+        info_hide_sec = LISTICLE_INFO_HIDE_SEC
+        outro_dur = LISTICLE_OUTRO_SEC
 
         segments: list[Path] = []
         sfx_events: list[tuple[float, Path]] = []
         audio_windows: list[tuple[float, float]] = []
-        beat_events: list[tuple[float, Path]] = []
         cursor = 0.0
 
-        # 1. Opening Topic Banner — voice reads it verbatim, then text fades out for 2.0s clean visual hold!
+        # 1. Opening Topic Card (shows topic clearly; never persistent behind items #5-#1)
         intro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
             card_type="intro",
@@ -2619,48 +2617,65 @@ def run_visual_short_pipeline(
             title=listicle["intro_title"],
             total_items=len(items),
             prefix="intro",
-            text_hide_at=intro_hide_at,
         )
         intro_mp4 = work_dir / "card_00_intro.mp4"
         intro_has_audio = _render_listicle_visual_card(intro_bg, intro_dt, "intro", intro_dur, intro_mp4, width, height, 0)
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
-        beat_events.append((cursor + SHORT_VOICE_LEAD_PAD_SEC, intro_vo_wav))
         segments.append(intro_mp4)
         intro_sfx = fetch_best_sfx("whoosh", sfx_dir, freesound_api_key=freesound_key)
         if intro_sfx.get("path"):
             sfx_events.append((0.05, Path(intro_sfx["path"])))
         cursor += intro_dur
 
-        # 2. Item Cards (#N -> #1) — NO persistent hook banner; text disappears cleanly after speech for 2.0s view hold!
-        for idx, (item, media, (item_vo_wav, _, item_hide_at, item_dur)) in enumerate(zip(items, item_media_list, item_vo_info), start=1):
-            item_dt = _build_safe_zone_drawtext_filters(
+        # 2. For each place (#N -> #1):
+        #    (a) Pure BLACK screen carrying ONLY rank & place name
+        #    (b) Clean video/image carrying ONLY brief info text that disappears at exactly 3.5 seconds!
+        for idx, (item, media) in enumerate(zip(items, item_media_list), start=1):
+            # (a) Black-screen place-name reveal card
+            name_dt = _build_safe_zone_drawtext_filters(
                 text_dir,
-                card_type="item",
+                card_type="item_title",
                 width=width,
                 height=height,
-                duration_sec=item_dur,
+                duration_sec=name_card_dur,
                 title=item["label"],
                 rank=item["rank"],
                 total_items=len(items),
-                fact=item["caption_text"],
-                prefix=f"item_{idx:02d}",
-                text_hide_at=item_hide_at,
+                prefix=f"title_{idx:02d}",
             )
-            card_mp4 = work_dir / f"card_{idx:02d}.mp4"
-            has_a = _render_listicle_visual_card(media, item_dt, "item", item_dur, card_mp4, width, height, idx)
-            if has_a:
-                audio_windows.append((cursor, cursor + item_dur))
-                log(f"    -> keeping real video audio on #{item['rank']} '{item['label']}'")
-            beat_events.append((cursor + SHORT_VOICE_LEAD_PAD_SEC, item_vo_wav))
-            segments.append(card_mp4)
-
+            title_mp4 = work_dir / f"card_{idx:02d}_title.mp4"
+            _render_black_title_card(name_dt, name_card_dur, title_mp4, width, height)
+            segments.append(title_mp4)
             sfx_info = fetch_best_sfx(item.get("sfx_cue") or "whoosh", sfx_dir, freesound_api_key=freesound_key)
             if sfx_info.get("path"):
                 sfx_events.append((cursor + 0.05, Path(sfx_info["path"])))
-            cursor += item_dur
+            cursor += name_card_dur
 
-        # 3. Dedicated CTA End-Card Beat — ZERO collision with last item caption, ZERO post-outro SFX
+            # (b) Clean video/image card — NO rank, NO name banner, ONLY brief info disappearing at 3.5s
+            info_dt = _build_safe_zone_drawtext_filters(
+                text_dir,
+                card_type="item_info",
+                width=width,
+                height=height,
+                duration_sec=item_media_dur,
+                fact=item["caption_text"],
+                prefix=f"info_{idx:02d}",
+                text_hide_at=info_hide_sec,
+            )
+            media_mp4 = work_dir / f"card_{idx:02d}_media.mp4"
+            has_a = _render_listicle_visual_card(media, info_dt, "item_info", item_media_dur, media_mp4, width, height, idx)
+            if has_a:
+                audio_windows.append((cursor, cursor + item_media_dur))
+                log(f"    -> keeping real video audio on #{item['rank']} '{item['label']}'")
+            segments.append(media_mp4)
+            log(
+                f"  [card] #{item['rank']} '{item['label']}': black-name={name_card_dur:.1f}s -> "
+                f"media={item_media_dur:.1f}s (info hides at {info_hide_sec:.1f}s, clean hold={item_media_dur - info_hide_sec:.1f}s)"
+            )
+            cursor += item_media_dur
+
+        # 3. Clean Black CTA End-Card Beat (ZERO post-outro SFX)
         outro_start = cursor
         outro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
@@ -2670,13 +2685,9 @@ def run_visual_short_pipeline(
             duration_sec=outro_dur,
             subline=cta_line,
             prefix="outro",
-            text_hide_at=outro_hide_at,
         )
         outro_mp4 = work_dir / "card_99_outro.mp4"
-        outro_has_audio = _render_listicle_visual_card(outro_bg, outro_dt, "outro", outro_dur, outro_mp4, width, height, 99)
-        if outro_has_audio:
-            audio_windows.append((cursor, cursor + outro_dur))
-        beat_events.append((cursor + SHORT_VOICE_LEAD_PAD_SEC, outro_vo_wav))
+        _render_black_title_card(outro_dt, outro_dur, outro_mp4, width, height)
         segments.append(outro_mp4)
         cursor += outro_dur
 
@@ -2685,21 +2696,12 @@ def run_visual_short_pipeline(
         assert segments[-1].name == "card_99_outro.mp4", "Outro card MUST be last!"
         sfx_events = [(t, p) for t, p in sfx_events if t < outro_start - 0.15]
 
-        # Build aligned Kokoro voice track + apply exact STUDIO_VOCAL_CHAIN
-        raw_short_vo = vo_dir / "short_voice_raw.wav"
-        mastered_short_vo = vo_dir / "short_voice_mastered.wav"
-        vo_mastered_dur = _build_aligned_short_voiceover_track(beat_events, cursor, raw_short_vo, mastered_short_vo)
-        log(
-            f"Short studio vocal chain applied: {len(beat_events)} beats | mastered={vo_mastered_dur:.2f}s "
-            f"(voice={chosen_voice}, speed={chosen_speed:.2f})"
-        )
-
         final_mp4 = out_dir / "final_video.mp4"
         log(
             f"Muxing {len(segments)} cards ({cursor:.1f}s: intro 0-{intro_dur:.1f}s, "
             f"items {intro_dur:.1f}-{outro_start:.1f}s, outro {outro_start:.1f}-{cursor:.1f}s) | "
-            f"voice={chosen_voice}@{chosen_speed:.2f} | real-audio clips={len(audio_windows)} | "
-            f"BGM={bgm_path.name if bgm_path else 'synth'} ({LONGFORM_BGM_DB}dB ducked) | SFX={len(sfx_events)} (0 post-outro)..."
+            f"voiceover=none | real-audio clips={len(audio_windows)} | "
+            f"BGM={bgm_path.name if bgm_path else 'synth'} | SFX={len(sfx_events)} (0 post-outro)..."
         )
         _mux_visual_short_with_bgm_and_sfx(
             segments,
@@ -2709,8 +2711,7 @@ def run_visual_short_pipeline(
             cursor,
             final_mp4,
             outro_start_sec=outro_start,
-            mastered_voice_wav=mastered_short_vo,
-            bgm_db=LONGFORM_BGM_DB,
+            mastered_voice_wav=None,
         )
 
         sync_check = verify_audio_matches_video(final_mp4, max_drift_sec=0.5)
@@ -2739,8 +2740,8 @@ def run_visual_short_pipeline(
         publish_label = _format_publish_label(publish_at_utc)
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {listicle['video_title']}\n"
-            f"VOICE: kokoro-onnx {chosen_voice} (speed={chosen_speed:.2f})\n"
-            f"BGM: {bgm_path.name if bgm_path else 'synth'} ({LONGFORM_BGM_DB}dB ducked)\n"
+            f"VOICE: none (music + black name cards + clean visuals)\n"
+            f"BGM: {bgm_path.name if bgm_path else 'synth'}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
             f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
@@ -2763,8 +2764,7 @@ def run_visual_short_pipeline(
                 "topic": listicle["chosen_topic"],
                 "title": listicle["video_title"],
                 "video": str(final_mp4),
-                "voice": chosen_voice,
-                "speed": chosen_speed,
+                "voice": "none",
                 "bgm": bgm_path.name if bgm_path else "synth",
                 "clips_with_real_audio": len(audio_windows),
                 "duration_sec": round(cursor, 2),
