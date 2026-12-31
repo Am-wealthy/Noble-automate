@@ -4,15 +4,16 @@
 Runs cleanly on GitHub Actions (free Ubuntu runner) or locally.
 
 Formats:
-  - `--format short` (Visual Top-5 Countdown Short — NO voiceover script needed):
+  - `--format short` (Visual Top-5 Countdown Short with Kokoro ONNX voiceover):
       1. Bold intro title card (e.g., "5 MOST EXPENSIVE PLACES IN THE WORLD")
       2. 5 HD visual cards (#5 -> #1) — ALL video sources checked FIRST
          (NASA -> Wikimedia -> Pixabay -> Pexels), falling back to smoothly
          animated high-res images (Ken Burns zoom) when no video exists.
       3. Item rank, bold name, and short educational fact fade in slowly.
       4. Final card: "FOLLOW FOR MORE".
-      5. Audio: one continuous track from the 4 uploaded background music MP3s
-         + subtle Wikimedia Commons SFX at each reveal (no gaps or seams).
+      5. Audio: studio-mastered Kokoro ONNX voiceover per card + one continuous
+         background music track (-24 dB, gently sidechain-ducked under speech)
+         + subtle Wikimedia Commons SFX at each reveal (zero post-outro SFX).
   - `--format long` (Narrated Long-Form Documentary, 16:9):
       Strict scripting rules + resilient never-stopping voiceover via
       `voiceover_guard.py` + videos-first media + Thumbnail Idea overlay.
@@ -791,19 +792,21 @@ EAR-FIRST WRITING & RETENTION RULES (topic-agnostic):
 Include ALL of these (do not skip any):
 1. Chosen Topic: "{topic}"
 2. Clickable Title: short, clear title with the main topic keyword
-3. 3-Second Hook: 1 punchy line opening right onto the strongest visual
+3. 3-Second Hook: 1 ultra-crisp spoken line (4-6 words max, fits in ~2s) opening right onto the strongest visual
 4. 5 UNIQUE items (#5 -> #1, shown for 5 seconds each):
    - `name`: crisp 1-4 words (easy for a child to read)
    - `canonical_name`: exact Wikipedia/official name of that exact place/species/object
    - `must_match_terms`: 1-2 exact words proving a clip/photo is truly this item
    - `forbidden_terms`: optional list of trap words to reject
    - `fact`: short 5-10 word TRUE, surprising educational fact (written straight to the point)
+   - `caption_text`: exact punchy spoken line for this card (8-12 words max so it fits naturally inside 5s; exact spelling)
+   - `tts_text`: natural phonetic respelling ONLY if `name` or a term is tricky for Kokoro ONNX to pronounce; otherwise identical to `caption_text`
    - `visual_cue`: exact camera/visual shot description
    - `on_screen_text`: 2-4 bold highlight words
    - `sfx_cue`: subtle Wikimedia sound effect cue (`whoosh`, `chime`, `boom`, `splash`, `wind`, etc.)
    - `search_queries`: 3 exact search queries ALL containing `canonical_name`
 5. Ending & Comment Prompt:
-   - `ending_takeaway`: 1 short sentence main takeaway written so it loops smoothly back into the hook!
+   - `ending_takeaway`: 1 short spoken sentence (5-8 words max, fits in ~3s) written so it loops smoothly back into the hook!
    - `comment_question`: 1 easy question to spark comments.
    - Final screen CTA is always `"FOLLOW FOR MORE"`.
 6. Hashtags: 3-5 specific hashtags matching the exact topic.
@@ -813,8 +816,8 @@ Return ONLY valid JSON (no markdown fences, no commentary):
   "chosen_topic": "{topic}",
   "video_title": "Short clickable title under 65 chars with main keyword",
   "intro_title": "2 short bold uppercase lines separated by \\n",
-  "hook_3s": "1 punchy opening hook line",
-  "ending_takeaway": "1-sentence takeaway that loops smoothly back into the hook",
+  "hook_3s": "5 most jaw-dropping places.",
+  "ending_takeaway": "Which one blew your mind most?",
   "comment_question": "1 easy question to spark comments",
   "hashtags": ["#Tag1", "#Tag2", "#Tag3", "#Shorts"],
   "items": [
@@ -825,6 +828,8 @@ Return ONLY valid JSON (no markdown fences, no commentary):
       "must_match_terms": ["Bora Bora"],
       "forbidden_terms": [],
       "fact": "Volcanic island surrounded by a turquoise barrier reef",
+      "caption_text": "Number five, Bora Bora — a volcanic island wrapped in turquoise reef.",
+      "tts_text": "Number five, Bora Bora — a volcanic island wrapped in turquoise reef.",
       "visual_cue": "Aerial shot of Bora Bora turquoise lagoon",
       "on_screen_text": "TURQUOISE LAGOON",
       "search_queries": ["Bora Bora", "Bora Bora lagoon", "Bora Bora Mount Otemanu"],
@@ -1040,14 +1045,21 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
                 anchored_queries.append(qc)
         deduped_queries = list(dict.fromkeys(q for q in anchored_queries if q))[:4]
 
+        rank_num = int(raw.get("rank") or (5 - idx))
+        default_spoken = f"Number {rank_num}, {name}. {fact}." if fact else f"Number {rank_num}, {name}."
+        caption_text = re.sub(r"\s+", " ", str(raw.get("caption_text") or default_spoken)).strip()[:140]
+        tts_text = re.sub(r"\s+", " ", str(raw.get("tts_text") or caption_text)).strip()[:160]
+
         items_out.append(
             {
-                "rank": int(raw.get("rank") or (5 - idx)),
+                "rank": rank_num,
                 "name": name,
                 "canonical_name": canonical_name,
                 "must_match_terms": must_match_terms,
                 "forbidden_terms": forbidden_terms,
                 "fact": fact,
+                "caption_text": caption_text,
+                "tts_text": tts_text,
                 "visual_cue": visual_cue,
                 "on_screen_text": on_screen_text,
                 "search_queries": deduped_queries,
@@ -1392,6 +1404,92 @@ def _render_listicle_visual_card(
     return keep_source_audio
 
 
+def _fit_short_beat_to_slot(src_wav: Path, out_wav: Path, target_slot_sec: float) -> tuple[float, float]:
+    """Fit a trimmed Kokoro Short beat cleanly inside its card slot using gentle atempo (max 1.25x).
+
+    Returns (fitted_audio_dur_sec, final_card_dur_sec) so speech is never clipped mid-word.
+    """
+    raw_dur = probe_stream_duration(src_wav, "a:0")
+    safe_slot = max(1.0, float(target_slot_sec))
+    max_speech_sec = max(0.8, safe_slot - 0.18)
+    if raw_dur <= 0.0:
+        raise RuntimeError(f"Short voiceover beat is empty: {src_wav}")
+
+    if raw_dur <= max_speech_sec:
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src_wav),
+                "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
+                str(out_wav),
+            ],
+            check=True,
+            timeout=30,
+        )
+        return raw_dur, round(safe_slot, 3)
+
+    ratio = min(1.25, raw_dur / max_speech_sec)
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_wav),
+            "-af", f"atempo={ratio:.4f}",
+            "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
+            str(out_wav),
+        ],
+        check=True,
+        timeout=30,
+    )
+    fitted_dur = probe_stream_duration(out_wav, "a:0") or (raw_dur / ratio)
+    final_card_dur = round(max(safe_slot, fitted_dur + 0.18), 3)
+    return fitted_dur, final_card_dur
+
+
+def _build_aligned_short_voiceover_track(
+    beat_events: list[tuple[float, Path]],
+    total_dur: float,
+    out_raw_wav: Path,
+    out_mastered_wav: Path,
+) -> float:
+    """Place each trimmed Short beat at its exact card timestamp, then apply the studio vocal chain."""
+    safe_total = max(1.0, round(total_dur, 3))
+    inputs: list[str] = ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=mono:d={safe_total:.3f}"]
+    parts: list[str] = ["[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono[bed]"]
+    mix_labels: list[str] = ["[bed]"]
+    for idx, (start_sec, beat_wav) in enumerate(beat_events, start=1):
+        if not beat_wav.is_file():
+            continue
+        delay_ms = max(0, int(round(start_sec * 1000)))
+        inputs.extend(["-i", str(beat_wav)])
+        lbl = f"b{idx}"
+        parts.append(
+            f"[{idx}:a]aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,"
+            f"adelay={delay_ms}|{delay_ms},"
+            f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[{lbl}]"
+        )
+        mix_labels.append(f"[{lbl}]")
+
+    parts.append(
+        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
+        f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[vo_raw]"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            *inputs,
+            "-filter_complex", ";".join(parts),
+            "-map", "[vo_raw]",
+            "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
+            str(out_raw_wav),
+        ],
+        check=True,
+        timeout=90,
+    )
+    apply_studio_vocal_chain(out_raw_wav, out_mastered_wav)
+    return probe_stream_duration(out_mastered_wav, "a:0") or safe_total
+
+
 def _mux_visual_short_with_bgm_and_sfx(
     segments: list[Path],
     bgm_path: Path | None,
@@ -1400,10 +1498,15 @@ def _mux_visual_short_with_bgm_and_sfx(
     total_dur: float,
     out_mp4: Path,
     outro_start_sec: float | None = None,
+    mastered_voice_wav: Path | None = None,
+    bgm_db: int = LONGFORM_BGM_DB,
 ) -> None:
-    """Concatenate visual cards preserving real clip audio, ducking BGM cleanly, and blocking ANY SFX at/after outro."""
+    """Concatenate Short cards with studio-mastered Kokoro voiceover, -24 dB sidechain-ducked BGM, real clip audio, and zero post-outro SFX."""
     safe_total = max(1.0, round(total_dur, 3))
     sfx_cutoff = round(outro_start_sec, 3) if outro_start_sec is not None else round(safe_total - 0.15, 3)
+    has_voice = bool(mastered_voice_wav and mastered_voice_wav.is_file() and mastered_voice_wav.stat().st_size > 1000)
+    clamped_bgm_db = max(-26, min(-22, int(bgm_db)))
+
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
         list_file = Path(fh.name)
         for seg in segments:
@@ -1411,40 +1514,68 @@ def _mux_visual_short_with_bgm_and_sfx(
             fh.write(f"file '{esc}'\n")
     try:
         inputs: list[str] = ["-f", "concat", "-safe", "0", "-i", str(list_file)]
-        # Input 0 carries both concatenated video AND per-card real original audio (or silence)
+        clip_gain = "0.22" if has_voice else "1.0"
         audio_parts: list[str] = [
             f"[0:a]aresample=48000:async=1:first_pts=0,"
             f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-            f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[clipaudio]"
+            f"volume={clip_gain},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[clipaudio]"
         ]
         mix_labels: list[str] = ["[clipaudio]"]
         fade_out_st = max(0.3, safe_total - 1.2)
+        next_idx = 1
 
-        # Smoothly duck BGM underneath any card that has real original video sound
-        if audio_windows:
-            cond = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in audio_windows)
-            bgm_vol_filter = f"volume='if({cond},0.32,0.82)':eval=frame"
-        else:
-            bgm_vol_filter = "volume=0.82"
-
-        if bgm_path and bgm_path.is_file():
-            inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+        if has_voice:
+            inputs.extend(["-i", str(mastered_voice_wav)])
+            vo_idx = next_idx
+            next_idx += 1
             audio_parts.append(
-                f"[1:a]aresample=48000:async=1:first_pts=0,"
+                f"[{vo_idx}:a]aresample=48000:async=1:first_pts=0,"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
+                f"asplit=2[vo_main][vo_sc]"
+            )
+            mix_labels.append("[vo_main]")
+
+            bgm_idx = next_idx
+            next_idx += 1
+            if bgm_path and bgm_path.is_file():
+                inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+            else:
+                inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=98:duration={safe_total:.3f}"])
+            audio_parts.append(
+                f"[{bgm_idx}:a]aresample=48000:async=1:first_pts=0,"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                 f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-                f"{bgm_vol_filter},afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d=1.20[bgm]"
+                f"volume={clamped_bgm_db}dB,"
+                f"afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d=1.20[bgm_raw];"
+                f"[bgm_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1[bgm]"
             )
             mix_labels.append("[bgm]")
         else:
-            inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=110:duration={safe_total:.3f}"])
-            audio_parts.append(
-                f"[1:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"volume=0.06,afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.3f}:d=1.0[bgm]"
-            )
+            if audio_windows:
+                cond = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in audio_windows)
+                bgm_vol_filter = f"volume='if({cond},0.32,0.82)':eval=frame"
+            else:
+                bgm_vol_filter = "volume=0.82"
+            bgm_idx = next_idx
+            next_idx += 1
+            if bgm_path and bgm_path.is_file():
+                inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+                audio_parts.append(
+                    f"[{bgm_idx}:a]aresample=48000:async=1:first_pts=0,"
+                    f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                    f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
+                    f"{bgm_vol_filter},afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d=1.20[bgm]"
+                )
+            else:
+                inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=110:duration={safe_total:.3f}"])
+                audio_parts.append(
+                    f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                    f"volume=0.06,afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.3f}:d=1.0[bgm]"
+                )
             mix_labels.append("[bgm]")
 
-        next_idx = 2
+        sfx_vol = "0.20" if has_voice else "0.28"
         for s_i, (start_sec, sfx_file) in enumerate(sfx_events):
             # NEVER allow extra sound effects at or after the outro start (0:27+)
             if not sfx_file.is_file() or start_sec >= sfx_cutoff - 0.15:
@@ -1456,15 +1587,16 @@ def _mux_visual_short_with_bgm_and_sfx(
             audio_parts.append(
                 f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume=0.28,adelay={delay_ms}|{delay_ms},"
+                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume={sfx_vol},adelay={delay_ms}|{delay_ms},"
                 f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f}[{lbl}]"
             )
             mix_labels.append(f"[{lbl}]")
             next_idx += 1
 
+        final_norm = "alimiter=limit=0.95" if has_voice else "loudnorm=I=-16:TP=-1.5:LRA=11"
         audio_parts.append(
             f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
-            f"loudnorm=I=-16:TP=-1.5:LRA=11,atrim=0:{safe_total:.3f}[aout]"
+            f"{final_norm},atrim=0:{safe_total:.3f}[aout]"
         )
 
         subprocess.run(
@@ -2033,21 +2165,26 @@ def run_visual_short_pipeline(
     history_path: Path = DEFAULT_HISTORY_PATH,
     publish_at_hour_wat: int | None = None,
     publish_delay_minutes: int = 60,
+    voice: str | None = None,
+    speed: float | None = None,
 ) -> dict[str, Any]:
-    """Build a unique 30s visual Top-5 Short:
+    """Build a unique 30s Top-5 Short with studio-mastered Kokoro ONNX voiceover:
     - 0:00 - 0:02 Intro Hook (always first)
     - 0:02 - 0:27 Five countdown items (#5 -> #1, 5.0s each)
     - 0:27 - 0:30 Outro ('FOLLOW FOR MORE', zero extra SFX/cards after outro)
+    - Warm human Kokoro ONNX narration per card + dead-air trim + STUDIO_VOCAL_CHAIN + -24 dB ducked BGM
     - Safe-zone drawtext boxes (y=450..1200, box=1:boxcolor=black@0.5:boxborderw=15)
     - Mandatory exact-match video -> exact-match zoomed image -> else restart AFRESH with new topic (no blank/blurred background!).
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     width, height = 1080, 1920
+    chosen_voice, chosen_speed = normalize_voice_and_speed(voice, speed)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     history = _load_history(history_path)
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
     freesound_key = os.getenv("FREESOUND_API_KEY", "").strip()
+    log(f"Short Kokoro voiceover configured: voice={chosen_voice} speed={chosen_speed:.2f} | BGM={LONGFORM_BGM_DB}dB ducked")
 
     import time
 
@@ -2217,13 +2354,65 @@ def run_visual_short_pipeline(
         intro_bg = item_media_list[-1]   # #1 item visual opens the 0:00-0:02 hook
         outro_bg = item_media_list[0]    # #5 item visual closes the 0:27-0:30 outro (smooth loop)
 
-        intro_dur = 2.0 if test_offline else LISTICLE_INTRO_SEC   # 0:00 - 0:02
-        item_dur = 2.0 if test_offline else LISTICLE_ITEM_SEC     # 5 items x 5s = 25s (0:02 - 0:27)
-        outro_dur = 3.0 if test_offline else LISTICLE_OUTRO_SEC   # 0:27 - 0:30
+        intro_target = 2.0 if test_offline else LISTICLE_INTRO_SEC   # 0:00 - 0:02
+        item_target = 2.0 if test_offline else LISTICLE_ITEM_SEC     # 5 items x 5s = 25s (0:02 - 0:27)
+        outro_target = 3.0 if test_offline else LISTICLE_OUTRO_SEC   # 0:27 - 0:30
+
+        # Synthesize one full natural Kokoro ONNX beat per card (intro, #5..#1, outro)
+        vo_dir = work_dir / "voice_beats"
+        vo_dir.mkdir(parents=True, exist_ok=True)
+
+        def _synth_short_beat(label: str, tts_txt: str, cap_txt: str, slot_sec: float, slug: str) -> tuple[Path, float, float]:
+            raw_wav = vo_dir / f"{slug}_raw.wav"
+            fit_wav = vo_dir / f"{slug}_fit.wav"
+            if test_offline:
+                tone_dur = round(max(0.8, min(slot_sec - 0.35, 1.5)), 2)
+                subprocess.run(
+                    [
+                        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", f"sine=frequency=240:duration={tone_dur}",
+                        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav),
+                    ],
+                    check=True,
+                    timeout=30,
+                )
+                engine = f"offline-tone({chosen_voice}@{chosen_speed:.2f})"
+            else:
+                _, _, engine = synthesize_beat_voiceover(
+                    tts_text=tts_txt,
+                    caption_text=cap_txt,
+                    out_wav=raw_wav,
+                    voice=chosen_voice,
+                    speed=chosen_speed,
+                    beat_label=label,
+                    log_fn=log,
+                )
+            fit_dur, card_dur = _fit_short_beat_to_slot(raw_wav, fit_wav, slot_sec)
+            log(f"  [short-vo] {label}: voice={chosen_voice} speed={chosen_speed:.2f} dur={fit_dur:.2f}s card={card_dur:.2f}s [{engine}]")
+            return fit_wav, fit_dur, card_dur
+
+        intro_vo_wav, _, intro_dur = _synth_short_beat(
+            "intro",
+            listicle["hook_3s"],
+            listicle["hook_3s"],
+            intro_target,
+            "00_intro",
+        )
+        item_vo_info: list[tuple[Path, float, float]] = []
+        for idx, item in enumerate(items, start=1):
+            default_line = f"Number {item['rank']}, {item['name']}. {item['fact']}."
+            cap_line = item.get("caption_text") or default_line
+            tts_line = item.get("tts_text") or cap_line
+            item_vo_info.append(
+                _synth_short_beat(f"#{item['rank']} {item['name']}", tts_line, cap_line, item_target, f"{idx:02d}_item")
+            )
+        outro_line = listicle["ending_takeaway"] or "Follow for more!"
+        outro_vo_wav, _, outro_dur = _synth_short_beat("outro", outro_line, outro_line, outro_target, "99_outro")
 
         segments: list[Path] = []
         sfx_events: list[tuple[float, Path]] = []
         audio_windows: list[tuple[float, float]] = []
+        beat_events: list[tuple[float, Path]] = []
         cursor = 0.0
 
         # 1. 0:00 - 0:02 Intro Hook Card (ALWAYS FIRST — never at the end)
@@ -2241,14 +2430,15 @@ def run_visual_short_pipeline(
         intro_has_audio = _render_listicle_visual_card(intro_bg, intro_dt, "intro", intro_dur, intro_mp4, width, height, 0)
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
+        beat_events.append((cursor + 0.05, intro_vo_wav))
         segments.append(intro_mp4)
         intro_sfx = fetch_best_sfx("whoosh", sfx_dir, freesound_api_key=freesound_key)
         if intro_sfx.get("path"):
             sfx_events.append((0.05, Path(intro_sfx["path"])))
         cursor += intro_dur
 
-        # 2. 0:02 - 0:27 Countdown Item Cards (#5 -> #1, exact 5.0s each)
-        for idx, (item, media) in enumerate(zip(items, item_media_list), start=1):
+        # 2. 0:02 - 0:27 Countdown Item Cards (#5 -> #1)
+        for idx, (item, media, (item_vo_wav, _, item_dur)) in enumerate(zip(items, item_media_list, item_vo_info), start=1):
             item_dt = _build_safe_zone_drawtext_filters(
                 text_dir,
                 card_type="item",
@@ -2267,6 +2457,7 @@ def run_visual_short_pipeline(
             if has_a:
                 audio_windows.append((cursor, cursor + item_dur))
                 log(f"    -> keeping real video audio on #{item['rank']} '{item['name']}'")
+            beat_events.append((cursor + 0.08, item_vo_wav))
             segments.append(card_mp4)
 
             sfx_info = fetch_best_sfx(item.get("sfx_cue") or "whoosh", sfx_dir, freesound_api_key=freesound_key)
@@ -2289,6 +2480,7 @@ def run_visual_short_pipeline(
         outro_has_audio = _render_listicle_visual_card(outro_bg, outro_dt, "outro", outro_dur, outro_mp4, width, height, 99)
         if outro_has_audio:
             audio_windows.append((cursor, cursor + outro_dur))
+        beat_events.append((cursor + 0.08, outro_vo_wav))
         segments.append(outro_mp4)
         cursor += outro_dur
 
@@ -2297,11 +2489,21 @@ def run_visual_short_pipeline(
         assert segments[-1].name == "card_99_outro.mp4", "Outro card MUST be last!"
         sfx_events = [(t, p) for t, p in sfx_events if t < outro_start - 0.15]
 
+        # Build aligned Kokoro voice track + apply exact STUDIO_VOCAL_CHAIN
+        raw_short_vo = vo_dir / "short_voice_raw.wav"
+        mastered_short_vo = vo_dir / "short_voice_mastered.wav"
+        vo_mastered_dur = _build_aligned_short_voiceover_track(beat_events, cursor, raw_short_vo, mastered_short_vo)
+        log(
+            f"Short studio vocal chain applied: {len(beat_events)} beats | mastered={vo_mastered_dur:.2f}s "
+            f"(voice={chosen_voice}, speed={chosen_speed:.2f})"
+        )
+
         final_mp4 = out_dir / "final_video.mp4"
         log(
-            f"Muxing {len(segments)} cards ({cursor:.1f}s: intro 0-{intro_dur:.0f}s, "
-            f"items {intro_dur:.0f}-{outro_start:.0f}s, outro {outro_start:.0f}-{cursor:.0f}s) | "
-            f"real-audio clips={len(audio_windows)} | BGM={bgm_path.name if bgm_path else 'synth'} | SFX={len(sfx_events)} (0 post-outro)..."
+            f"Muxing {len(segments)} cards ({cursor:.1f}s: intro 0-{intro_dur:.1f}s, "
+            f"items {intro_dur:.1f}-{outro_start:.1f}s, outro {outro_start:.1f}-{cursor:.1f}s) | "
+            f"voice={chosen_voice}@{chosen_speed:.2f} | real-audio clips={len(audio_windows)} | "
+            f"BGM={bgm_path.name if bgm_path else 'synth'} ({LONGFORM_BGM_DB}dB ducked) | SFX={len(sfx_events)} (0 post-outro)..."
         )
         _mux_visual_short_with_bgm_and_sfx(
             segments,
@@ -2311,6 +2513,8 @@ def run_visual_short_pipeline(
             cursor,
             final_mp4,
             outro_start_sec=outro_start,
+            mastered_voice_wav=mastered_short_vo,
+            bgm_db=LONGFORM_BGM_DB,
         )
 
         sync_check = verify_audio_matches_video(final_mp4, max_drift_sec=0.5)
@@ -2339,7 +2543,8 @@ def run_visual_short_pipeline(
         publish_label = _format_publish_label(publish_at_utc)
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {listicle['video_title']}\n"
-            f"BGM: {bgm_path.name if bgm_path else 'synth'}\n"
+            f"VOICE: kokoro-onnx {chosen_voice} (speed={chosen_speed:.2f})\n"
+            f"BGM: {bgm_path.name if bgm_path else 'synth'} ({LONGFORM_BGM_DB}dB ducked)\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
             f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
@@ -2362,6 +2567,8 @@ def run_visual_short_pipeline(
                 "topic": listicle["chosen_topic"],
                 "title": listicle["video_title"],
                 "video": str(final_mp4),
+                "voice": chosen_voice,
+                "speed": chosen_speed,
                 "bgm": bgm_path.name if bgm_path else "synth",
                 "clips_with_real_audio": len(audio_windows),
                 "duration_sec": round(cursor, 2),
@@ -2415,6 +2622,8 @@ def run_pipeline(
             history_path=history_path,
             publish_at_hour_wat=publish_at_hour_wat,
             publish_delay_minutes=publish_delay_minutes,
+            voice=voice,
+            speed=speed,
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)

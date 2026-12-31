@@ -28,7 +28,7 @@ on:
           - "4"
         default: auto
       kokoro_voice:
-        description: "Kokoro ONNX voice (long-form narration)"
+        description: "Kokoro ONNX voice (Shorts & long-form narration)"
         required: false
         type: choice
         options:
