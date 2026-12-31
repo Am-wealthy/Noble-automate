@@ -143,9 +143,33 @@ LONGFORM_BGM_DB = -24  # subtle bed strictly inside -22 dB to -26 dB with gentle
 FPS = 30
 XFADE_COMP_SEC = 0.0  # concat pipeline keeps exact scene-locked audio duration
 
-LISTICLE_INTRO_SEC = 2.0   # 0:00 - 0:02 exact intro hook (always first)
-LISTICLE_ITEM_SEC = 5.0    # 0:02 - 0:27 five countdown items x 5s each
-LISTICLE_OUTRO_SEC = 3.0   # 0:27 - 0:30 outro (no extra SFX or cards after outro)
+LISTICLE_INTRO_SEC = 2.0   # 0:00 - 0:02 hook title banner ONLY here (never persistent behind items)
+LISTICLE_ITEM_SEC = 5.5    # comfortable pacing for 10-14 spoken words (expands naturally so zero cutoffs)
+LISTICLE_OUTRO_SEC = 2.0   # separate 1.5-2.0s CTA end-card beat (zero collision with last item caption)
+VALID_SUBJECT_TYPES = ("real_photo", "drone", "macro", "diagram", "map")
+DEFAULT_VISUAL_FORBIDDEN_TERMS = (
+    "watercolor",
+    "sketch",
+    "drawing",
+    "cartoon",
+    "illustration",
+    "costume",
+    "cosplay",
+    "green screen",
+    "chroma key",
+    "stock metaphor",
+    "clipart",
+    "vector",
+    "anime",
+)
+DANGLING_END_WORDS = {
+    "often", "of", "which", "and", "the", "a", "an", "in", "on", "at", "to", "for",
+    "with", "from", "by", "as", "or", "but", "yet", "so", "if", "when", "where",
+    "who", "that", "this", "these", "those", "them", "their", "its", "is", "are",
+    "was", "were", "be", "been", "being", "have", "has", "had", "into", "onto",
+    "about", "because", "while", "until", "than", "then", "very", "just", "also",
+    "like", "near", "over", "under", "between", "through", "during", "made",
+}
 MAX_TOPIC_ATTEMPTS = 5     # restart fresh with a new topic if any item lacks exact video/image
 MAX_SHORT_WALL_SEC = 420.0 # 7-minute hard fetch/retry budget so GitHub Actions never hangs 45m
 DEFAULT_HISTORY_PATH = REPO_ROOT / "output_history" / "history.json"
@@ -755,15 +779,81 @@ def _select_short_bgm(topic: str, bgm_arg: str = "auto", last_bgm_id: str = "") 
     return chosen["path"], chosen["id"]
 
 
+def _count_words(text: str) -> int:
+    return len(re.findall(r"[A-Za-z0-9'\u2019-]+", str(text or "")))
+
+
+def _normalize_subject_type(val: Any) -> str:
+    s = re.sub(r"[^a-z_]+", "_", str(val or "").strip().lower()).strip("_")
+    return s if s in VALID_SUBJECT_TYPES else "real_photo"
+
+
+def _merge_forbidden_terms(raw_terms: Any) -> list[str]:
+    merged: list[str] = []
+    if isinstance(raw_terms, list):
+        for t in raw_terms:
+            tc = re.sub(r"\s+", " ", str(t or "")).strip()[:40]
+            if tc:
+                merged.append(tc)
+    for dt in DEFAULT_VISUAL_FORBIDDEN_TERMS:
+        if dt.lower() not in {x.lower() for x in merged}:
+            merged.append(dt)
+    return merged[:18]
+
+
+def _check_complete_sentence(text: str, field_name: str) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        raise ValueError(f"{field_name} is empty.")
+    if clean[-1] not in ".?!":
+        raise ValueError(f"{field_name} must end with terminal punctuation (., ?, !): {clean!r}")
+    last_word = re.sub(r"[^a-zA-Z]+$", "", clean[:-1].strip().split()[-1]).lower() if clean[:-1].strip() else ""
+    if not last_word or last_word in DANGLING_END_WORDS:
+        raise ValueError(f"{field_name} ends on dangling word {last_word!r}: {clean!r}")
+    if re.search(r"\bmade\s+of[.?!]$", clean, flags=re.IGNORECASE):
+        raise ValueError(f"{field_name} ends mid-clause ('made of'): {clean!r}")
+    return clean
+
+
+def _to_strict_showrunner_json(listicle: dict[str, Any]) -> dict[str, Any]:
+    """Export the exact requested short-form showrunner JSON schema with zero extra/ASR fields."""
+    hook = listicle["hook"]
+    cta = listicle["cta"]
+    return {
+        "title": listicle["title"],
+        "hook": {
+            "caption_text": hook["caption_text"],
+            "tts_text": hook["tts_text"],
+            "visual_query": hook["visual_query"],
+            "subject_type": hook["subject_type"],
+            "forbidden_terms": list(hook["forbidden_terms"]),
+        },
+        "items": [
+            {
+                "rank": int(it["rank"]),
+                "label": it["label"],
+                "caption_text": it["caption_text"],
+                "tts_text": it["tts_text"],
+                "visual_query": it["visual_query"],
+                "subject_type": it["subject_type"],
+                "forbidden_terms": list(it["forbidden_terms"]),
+            }
+            for it in listicle["items"]
+        ],
+        "cta": {
+            "caption_text": cta["caption_text"],
+            "tts_text": cta["tts_text"],
+            "comment_question": cta["comment_question"],
+        },
+    }
+
+
 def generate_visual_listicle_with_gemini(
     topic: str,
     api_key: str,
     avoid_items: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Generate a unique visual Top-5 Countdown Short following every rule (zero duplication, 6s pacing, looping ending)."""
-    from google import genai
-    from google.genai import types
-
+    """Strict short-form video showrunner generator (hard fact gate, sentence lock, separate caption/tts, clean overlays)."""
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing. Add it in GitHub Settings -> Secrets and variables -> Actions.")
 
@@ -774,68 +864,64 @@ def generate_visual_listicle_with_gemini(
         if avoid_list:
             avoid_block = f"\nNEVER reuse any of these previously featured items: {avoid_list}\n"
 
-    prompt = f"""Create ONE completely original visual YouTube Short countdown (exact 30-second pacing: 0:00-0:02 intro, 0:02-0:27 five items x 5s, 0:27-0:30 outro) strictly about: "{topic}"
+    prompt = f"""You are an expert short-form video scriptwriter and showrunner. Write ONE factually tight, smoothly narrated, glitch-free YouTube Short strictly about: "{topic}"
 {avoid_block}
-STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
-- EVERY single item MUST literally belong to "{topic}" (e.g., if the topic is places, ONLY real famous geographic places; if animals, ONLY real named animal species; never mix categories or drift off-topic).
-- EVERY single item MUST be a REAL, well-known, visually recognizable subject that has real photographs on Wikipedia/Wikimedia Commons.
-- `name` and `canonical_name` MUST match the exact real-world place/animal/landmark/object (NEVER invent names or swap in something else).
-- Every `search_queries` entry MUST contain the EXACT `canonical_name` (NO generic queries like "beautiful place", "tropical island", "nature video", or "luxury travel" — those cause wrong videos!).
-- Provide `must_match_terms`: 1-2 short identifying keywords from `canonical_name` that MUST appear in a video or photo's title/tags/description to prove it really shows this exact item.
-- Provide `forbidden_terms`: 0-3 homonym trap words to reject if relevant (e.g. for "Monaco" -> ["monaco car", "monaco shirt"]; otherwise []).
+1. HARD FACT & PREMISE GATE (NO OFF-TOPIC FILLER)
+- Every single item in the list MUST strictly satisfy the exact promise in the title.
+- If the title specifies a constraint (e.g., "carved out of living rock", "underwater", "no electricity"), verify each item actually meets it. NEVER pad a list with loosely related masonry, ruins, or generic examples just to hit 5 items—swap in a real match or reduce the count.
+- Cut any item whose core claim cannot be stated in one clear, accurate sentence.
+- Every subject MUST be a real, well-known, heavily photographed subject matching its exact official/Wikipedia name.
 
-EAR-FIRST WRITING & RETENTION RULES (topic-agnostic):
-- Straight to the point with fresh, surprising knowledge in every single item (never generic filler).
-- Use natural contractions (`don't`, `it's`, `can't`, `there's`, `you'll`), mix short 3–6 word punchy lines with medium flowing sentences, and use `—` / `...` / commas for natural breathing pauses.
-- End each point with a crisp closing insight that naturally bridges to the next point — captivating and irresistible WITHOUT begging or persuading viewers to stay.
+2. SENTENCE-COMPLETION & SEAM LOCK (ZERO CUTOFFS)
+- Every beat (`hook`, every `item`, and `cta`) MUST be a complete, grammatically finished sentence ending with terminal punctuation (`.`, `?`, or `!`).
+- NEVER truncate a sentence mid-clause or end a beat on a dangling word (`often`, `made of`, `which`, `and`, `the`, `in`, `them`).
+- Keep each item's spoken line to 10–14 words so it fits comfortably with zero hard audio cuts.
+- Open immediately with a 4–7 word hook. No throat-clearing, no bloated intro.
 
-Include ALL of these (do not skip any):
-1. Chosen Topic: "{topic}"
-2. Clickable Title: short, clear title with the main topic keyword
-3. 3-Second Hook: 1 ultra-crisp spoken line (4-6 words max, fits in ~2s) opening right onto the strongest visual
-4. 5 UNIQUE items (#5 -> #1, shown for 5 seconds each):
-   - `name`: crisp 1-4 words (easy for a child to read)
-   - `canonical_name`: exact Wikipedia/official name of that exact place/species/object
-   - `must_match_terms`: 1-2 exact words proving a clip/photo is truly this item
-   - `forbidden_terms`: optional list of trap words to reject
-   - `fact`: short 5-10 word TRUE, surprising educational fact (written straight to the point)
-   - `caption_text`: exact punchy spoken line for this card (8-12 words max so it fits naturally inside 5s; exact spelling)
-   - `tts_text`: natural phonetic respelling ONLY if `name` or a term is tricky for Kokoro ONNX to pronounce; otherwise identical to `caption_text`
-   - `visual_cue`: exact camera/visual shot description
-   - `on_screen_text`: 2-4 bold highlight words
-   - `sfx_cue`: subtle Wikimedia sound effect cue (`whoosh`, `chime`, `boom`, `splash`, `wind`, etc.)
-   - `search_queries`: 3 exact search queries ALL containing `canonical_name`
-5. Ending & Comment Prompt:
-   - `ending_takeaway`: 1 short spoken sentence (5-8 words max, fits in ~3s) written so it loops smoothly back into the hook!
-   - `comment_question`: 1 easy question to spark comments.
-   - Final screen CTA is always `"FOLLOW FOR MORE"`.
-6. Hashtags: 3-5 specific hashtags matching the exact topic.
+3. SEPARATE `caption_text` FROM `tts_text` (ZERO MISPRONUNCIATIONS)
+- Always output two separate fields per beat:
+  - `caption_text`: exact, properly spelled names, acronyms, and terms for on-screen subtitles.
+  - `tts_text`: phonetic/spoken respelling for ANY foreign place name, person, species, or tricky technical term (e.g., `Lalibela` -> `lah-lee-BEH-lah`, `Al-Khazneh` -> `ahl-KAHZ-neh`, `Kailash` -> `kye-LAHSH`, `Domitian` -> `doh-MISH-un`, `basalt` -> `buh-SAWLT`).
+- Use natural contractions (`it's`, `don't`, `you'll`) and smooth pacing so the narrator sounds human, not like a robotic index card reader.
 
-Return ONLY valid JSON (no markdown fences, no commentary):
+4. CLEAN VISUAL & OVERLAY RULES (NO GHOSTING OR OVERLAP)
+- The `hook` title banner is ONLY for `0.0s–2.0s`.
+- Every visual gets ONE clean `visual_query` (strictly containing the real subject name), a `subject_type` (`real_photo`, `drone`, `macro`, `diagram`, or `map`), and `forbidden_terms` (always exclude watercolor sketches, cartoons, costumes, stock metaphors, and unkeyed green screens, plus any homonym traps).
+- Reserve a separate `cta` end-card beat (1.5–2.0s) with `caption_text`, `tts_text`, and `comment_question`.
+
+5. PRE-OUTPUT SELF-CHECK (MANDATORY)
+Before returning JSON, verify:
+- Does every item strictly match the title's premise?
+- Does every `caption_text` and `tts_text` end with complete punctuation (`.`, `?`, or `!`) and NO dangling word?
+- Are all tricky proper nouns phonetically spelled in `tts_text`?
+- Is total spoken word count between 85 and 125 words (clean 35–48 second runtime)?
+
+Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commentary):
 {{
-  "chosen_topic": "{topic}",
-  "video_title": "Short clickable title under 65 chars with main keyword",
-  "intro_title": "2 short bold uppercase lines separated by \\n",
-  "hook_3s": "5 most jaw-dropping places.",
-  "ending_takeaway": "Which one blew your mind most?",
-  "comment_question": "1 easy question to spark comments",
-  "hashtags": ["#Tag1", "#Tag2", "#Tag3", "#Shorts"],
+  "title": "",
+  "hook": {{
+    "caption_text": "",
+    "tts_text": "",
+    "visual_query": "",
+    "subject_type": "real_photo",
+    "forbidden_terms": ["watercolor", "sketch", "cartoon", "costume", "green screen"]
+  }},
   "items": [
     {{
       "rank": 5,
-      "name": "Bora Bora",
-      "canonical_name": "Bora Bora",
-      "must_match_terms": ["Bora Bora"],
-      "forbidden_terms": [],
-      "fact": "Volcanic island surrounded by a turquoise barrier reef",
-      "caption_text": "Number five, Bora Bora — a volcanic island wrapped in turquoise reef.",
-      "tts_text": "Number five, Bora Bora — a volcanic island wrapped in turquoise reef.",
-      "visual_cue": "Aerial shot of Bora Bora turquoise lagoon",
-      "on_screen_text": "TURQUOISE LAGOON",
-      "search_queries": ["Bora Bora", "Bora Bora lagoon", "Bora Bora Mount Otemanu"],
-      "sfx_cue": "whoosh"
+      "label": "",
+      "caption_text": "",
+      "tts_text": "",
+      "visual_query": "",
+      "subject_type": "real_photo",
+      "forbidden_terms": ["watercolor", "sketch", "cartoon", "costume", "green screen"]
     }}
-  ]
+  ],
+  "cta": {{
+    "caption_text": "",
+    "tts_text": "",
+    "comment_question": ""
+  }}
 }}"""
 
     try:
@@ -846,9 +932,9 @@ Return ONLY valid JSON (no markdown fences, no commentary):
             timeout_sec=35.0,
             max_rounds=3,
             wall_budget_sec=150.0,
-            validate_fn=lambda data: _normalize_listicle(data, topic),
+            validate_fn=lambda data: _normalize_listicle(data, topic, strict=True),
         )
-        log(f"  [listicle] generated with {used_model}")
+        log(f"  [listicle] generated with {used_model} ({len(normalized['items'])} items, {normalized['total_spoken_words']} words)")
         return _verify_listicle_with_gemini(normalized, topic, client, used_model)
     except Exception as exc:
         raise RuntimeError(f"Listicle generation failed: {exc}") from exc
@@ -860,30 +946,20 @@ def _verify_listicle_with_gemini(
     client: Any,
     model_name: str,
 ) -> dict[str, Any]:
-    """Quick second-pass fact/context audit to replace any off-topic item or wrong name before media search."""
-    from google.genai import types
-
-    compact_items = [
-        {
-            "rank": i["rank"],
-            "name": i["name"],
-            "canonical_name": i.get("canonical_name", i["name"]),
-            "fact": i["fact"],
-            "search_queries": i["search_queries"],
-        }
-        for i in listicle["items"]
-    ]
-    audit_prompt = f"""Audit this Top-5 listicle STRICTLY for topic accuracy and exactness.
-Topic: "{topic}"
-Items: {json.dumps(compact_items, ensure_ascii=False)}
+    """Hard fact/premise audit: verify EVERY item satisfies the exact title constraint and ends with clean complete sentences."""
+    compact = _to_strict_showrunner_json(listicle)
+    audit_prompt = f"""Audit this short-form script STRICTLY against the Hard Fact & Premise Gate.
+Title / Premise: "{listicle['title']}" (Topic: "{topic}")
+Script JSON: {json.dumps(compact, ensure_ascii=False)}
 
 Check every single item:
-1. Does `name` literally belong to "{topic}"? (If NO, replace it with a real famous iconic item that 100% belongs.)
-2. Is `canonical_name` the exact Wikipedia article name for that real place/animal/object?
-3. Is `fact` strictly true for that exact named item?
-4. Do ALL `search_queries` include `canonical_name` (zero generic filler queries)?
+1. Does `label` + its claim in `caption_text` LITERALLY satisfy EVERY constraint in "{listicle['title']}"? (If NO — e.g., masonry/ruins when the title says "carved out of living rock" — replace it with a real verified match or DROP it rather than padding off-topic filler!)
+2. Does EVERY `caption_text` and `tts_text` (hook, items, cta) end with complete terminal punctuation (`.`, `?`, `!`) and NO dangling word?
+3. Are ALL tricky foreign names, people, species, or technical terms phonetically respelled in `tts_text` while keeping exact spelling in `caption_text`?
+4. Is every `visual_query` anchored strictly to that item's exact real subject name with a valid `subject_type` (`real_photo`, `drone`, `macro`, `diagram`, `map`)?
 
-Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schema (include `must_match_terms`, `forbidden_terms`, `visual_cue`, `on_screen_text`, `sfx_cue`, `search_queries`). If everything is already accurate, return {{"ok": true, "items": []}}."""
+If changes are needed, return the FULL revised JSON in the exact same schema (`title`, `hook`, `items`, `cta`).
+If everything already passes 100%, return {{"ok": true, "items": []}}."""
     try:
         verdict, _ = _generate_json_with_resilience(
             client,
@@ -894,15 +970,20 @@ Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schem
             wall_budget_sec=55.0,
             preferred_model=model_name,
         )
-        revised = verdict.get("items") or []
-        if isinstance(revised, list) and len(revised) >= 3:
-            merged = {**listicle, "items": revised}
-            checked = _normalize_listicle(merged, topic)
-            log(f"  [audit] revised listicle to stay 100% on topic '{topic}'")
+        revised_items = verdict.get("items") or []
+        if isinstance(revised_items, list) and len(revised_items) >= 2:
+            merged = {
+                "title": verdict.get("title") or listicle["title"],
+                "hook": verdict.get("hook") or listicle["hook"],
+                "items": revised_items,
+                "cta": verdict.get("cta") or listicle["cta"],
+            }
+            checked = _normalize_listicle(merged, topic, strict=True)
+            log(f"  [audit] revised script to pass hard premise gate ({len(checked['items'])} items, {checked['total_spoken_words']} words)")
             return checked
-        log(f"  [audit] all {len(listicle['items'])} items verified on-topic for '{topic}'")
+        log(f"  [audit] all {len(listicle['items'])} items passed hard premise gate for '{listicle['title']}'")
     except Exception as exc:
-        log(f"  [audit] skipped secondary check ({str(exc)[:80]})")
+        log(f"  [audit] keeping primary script ({str(exc)[:80]})")
     return listicle
 
 
@@ -913,180 +994,202 @@ def _replace_missing_listicle_item_with_gemini(
     rejected_names: list[str],
     api_key: str,
 ) -> dict[str, Any] | None:
-    """Replace ONE item that lacked an exact-match photo/video with a famous, heavily photographed alternative."""
-    from google import genai
-    from google.genai import types
-
+    """Replace ONE item that lacked verified media with a famous, heavily photographed alternative that strictly satisfies the title premise."""
     if not api_key:
         return None
 
     avoid_all = list(dict.fromkeys([n for n in (keep_names + rejected_names) if n]))
-    prompt = f"""In a Top-5 YouTube Short about "{topic}", item #{missing_item['rank']} ("{missing_item['name']}") did NOT have a verified high-resolution real photo or video available.
+    prompt = f"""In a YouTube Short titled "{topic}", item #{missing_item['rank']} ("{missing_item['label']}") did NOT have a verified high-resolution real photo or video available.
 
 Pick ONE replacement item that:
-1. 100% literally belongs to "{topic}" (exact same category, NEVER off-topic).
-2. Is EXTREMELY famous, iconic, and heavily photographed with a real English Wikipedia article and free Wikimedia Commons photos (no obscure private houses, no underwater sonar sites).
-3. Is NOT any of these: {json.dumps(avoid_all, ensure_ascii=False)}
+1. STRICTLY satisfies EVERY constraint in "{topic}" (NEVER pad with loosely related ruins, masonry, or generic filler).
+2. Is famous, real, and heavily photographed with a real English Wikipedia article and free Wikimedia Commons photos.
+3. Uses a complete 10–14 word sentence ending with `.`, `?`, or `!` (no dangling words).
+4. Provides exact spelling in `caption_text` and phonetic respelling in `tts_text` for any tricky proper nouns or foreign/technical terms.
+5. Is NOT any of these: {json.dumps(avoid_all, ensure_ascii=False)}
 
 Return ONLY valid JSON:
 {{
   "rank": {int(missing_item['rank'])},
-  "name": "1-4 crisp words",
-  "canonical_name": "Exact Wikipedia article title",
-  "must_match_terms": ["1-2 exact words"],
-  "forbidden_terms": [],
-  "fact": "short 5-10 word TRUE educational fact",
-  "visual_cue": "exact camera/visual shot description",
-  "on_screen_text": "2-4 bold highlight words",
-  "search_queries": ["canonical_name", "canonical_name photo", "canonical_name landmark"],
-  "sfx_cue": "{missing_item.get('sfx_cue') or 'whoosh'}"
+  "label": "1-4 crisp words",
+  "caption_text": "10-14 word complete sentence with exact spelling.",
+  "tts_text": "Same sentence with phonetic respellings if needed.",
+  "visual_query": "Exact subject name + clear visual description",
+  "subject_type": "real_photo",
+  "forbidden_terms": ["watercolor", "sketch", "cartoon", "costume", "green screen"]
 }}"""
     client = _make_genai_client(api_key)
-    for model_name in _gemini_models():
-        try:
-            resp = _generate_content_with_timeout(
-                client,
-                model_name,
-                prompt,
-                types.GenerateContentConfig(response_mime_type="application/json"),
-                timeout_sec=25.0,
-                label="replace_item",
-            )
-            raw = _parse_json_object(resp.text or "")
-            name = re.sub(r"\s+", " ", str(raw.get("name") or "")).strip()[:36]
-            if not name:
-                continue
-            name_key = re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
-            avoid_keys = {re.sub(r"[^a-z0-9]+", " ", x.lower()).strip() for x in avoid_all}
-            if not name_key or name_key in avoid_keys:
-                continue
-            canonical_name = re.sub(r"\s+", " ", str(raw.get("canonical_name") or name)).strip()[:52]
-            fact = re.sub(r"\s+", " ", str(raw.get("fact") or "")).strip()[:76]
-            visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or canonical_name)).strip()[:90]
-            on_screen_text = re.sub(r"\s+", " ", str(raw.get("on_screen_text") or name)).strip()[:36]
-            raw_must = raw.get("must_match_terms")
-            must_match_terms = (
-                [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_must if str(x).strip()][:3]
-                if isinstance(raw_must, list)
-                else []
-            )
-            raw_forbid = raw.get("forbidden_terms")
-            forbidden_terms = (
-                [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_forbid if str(x).strip()][:4]
-                if isinstance(raw_forbid, list)
-                else []
-            )
-            primary_lower = canonical_name.lower()
-            name_lower = name.lower()
-            base_name_lower = name.split(",", 1)[0].strip().lower()
-            anchored = [canonical_name, name]
-            for q in (raw.get("search_queries") or []):
-                qc = re.sub(r"\s+", " ", str(q or "")).strip()[:80]
-                if qc and (primary_lower in qc.lower() or name_lower in qc.lower() or (len(base_name_lower) >= 4 and base_name_lower in qc.lower())):
-                    anchored.append(qc)
-            return {
-                "rank": int(missing_item["rank"]),
-                "name": name,
-                "canonical_name": canonical_name,
-                "must_match_terms": must_match_terms,
-                "forbidden_terms": forbidden_terms,
-                "fact": fact,
-                "visual_cue": visual_cue,
-                "on_screen_text": on_screen_text,
-                "search_queries": list(dict.fromkeys(q for q in anchored if q))[:4],
-                "sfx_cue": re.sub(r"\s+", " ", str(raw.get("sfx_cue") or missing_item.get("sfx_cue") or "whoosh")).strip()[:32],
-            }
-        except Exception as exc:
-            if "404" in str(exc) or "NOT_FOUND" in str(exc):
-                continue
-            log(f"  [replace] error getting substitute item: {str(exc)[:100]}")
-            break
-    return None
+    try:
+        raw, _ = _generate_json_with_resilience(
+            client,
+            prompt,
+            label="replace_item",
+            timeout_sec=25.0,
+            max_rounds=2,
+            wall_budget_sec=50.0,
+        )
+        label = re.sub(r"\s+", " ", str(raw.get("label") or raw.get("name") or "")).strip()[:40]
+        if not label:
+            return None
+        key = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+        avoid_keys = {re.sub(r"[^a-z0-9]+", " ", x.lower()).strip() for x in avoid_all}
+        if not key or key in avoid_keys:
+            return None
+        caption_text = _check_complete_sentence(str(raw.get("caption_text") or ""), "replacement.caption_text")
+        tts_text = _check_complete_sentence(str(raw.get("tts_text") or caption_text), "replacement.tts_text")
+        visual_query = re.sub(r"\s+", " ", str(raw.get("visual_query") or label)).strip()[:90]
+        forbidden = _merge_forbidden_terms(raw.get("forbidden_terms"))
+        subject_type = _normalize_subject_type(raw.get("subject_type"))
+        return {
+            "rank": int(missing_item["rank"]),
+            "label": label,
+            "name": label,
+            "canonical_name": label,
+            "must_match_terms": [],
+            "forbidden_terms": forbidden,
+            "fact": caption_text,
+            "caption_text": caption_text,
+            "tts_text": tts_text,
+            "visual_query": visual_query,
+            "visual_cue": visual_query,
+            "subject_type": subject_type,
+            "on_screen_text": label.upper(),
+            "search_queries": list(dict.fromkeys([label, visual_query]))[:4],
+            "sfx_cue": missing_item.get("sfx_cue") or "whoosh",
+        }
+    except Exception as exc:
+        log(f"  [replace] could not get valid substitute item: {str(exc)[:100]}")
+        return None
 
 
-def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
+def _normalize_listicle(data: dict[str, Any], topic: str, *, strict: bool = False) -> dict[str, Any]:
     raw_items = data.get("items") or []
     items_out: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     for idx, raw in enumerate(raw_items):
-        name = re.sub(r"\s+", " ", str(raw.get("name") or "")).strip()[:36]
-        name_key = re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
-        if not name or not name_key or name_key in seen_names:
+        if not isinstance(raw, dict):
             continue
-        seen_names.add(name_key)
-        canonical_name = re.sub(r"\s+", " ", str(raw.get("canonical_name") or name)).strip()[:52]
-        fact = re.sub(r"\s+", " ", str(raw.get("fact") or "")).strip()[:76]
-        visual_cue = re.sub(r"\s+", " ", str(raw.get("visual_cue") or canonical_name)).strip()[:90]
-        on_screen_text = re.sub(r"\s+", " ", str(raw.get("on_screen_text") or name)).strip()[:36]
+        label = re.sub(r"\s+", " ", str(raw.get("label") or raw.get("name") or "")).strip()[:40]
+        label_key = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+        if not label or not label_key or label_key in seen_names:
+            continue
+        seen_names.add(label_key)
 
-        raw_must = raw.get("must_match_terms")
-        if isinstance(raw_must, list):
-            must_match_terms = [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_must if str(x).strip()][:3]
+        rank_num = int(raw.get("rank") or (len(raw_items) - idx))
+        fallback_fact = re.sub(r"\s+", " ", str(raw.get("fact") or "")).strip()
+        default_cap = f"Number {rank_num}, {label} — {fallback_fact}" if fallback_fact else f"Number {rank_num}, {label}."
+        if default_cap[-1] not in ".?!":
+            default_cap += "."
+
+        cap_raw = re.sub(r"\s+", " ", str(raw.get("caption_text") or default_cap)).strip()
+        tts_raw = re.sub(r"\s+", " ", str(raw.get("tts_text") or cap_raw)).strip()
+        caption_text = _check_complete_sentence(cap_raw, f"item[{idx}].caption_text")
+        tts_text = _check_complete_sentence(tts_raw, f"item[{idx}].tts_text")
+
+        item_wc = _count_words(tts_text)
+        if strict and (item_wc < 7 or item_wc > 18):
+            raise ValueError(f"item[{idx}] spoken word count {item_wc} out of safe range (target 10-14): {tts_text!r}")
+
+        visual_query = re.sub(r"\s+", " ", str(raw.get("visual_query") or raw.get("visual_cue") or label)).strip()[:95]
+        subject_type = _normalize_subject_type(raw.get("subject_type"))
+        forbidden_terms = _merge_forbidden_terms(raw.get("forbidden_terms"))
+
+        canonical_name = re.sub(r"\s+", " ", str(raw.get("canonical_name") or label)).strip()[:52]
+        anchored_queries = [label]
+        if canonical_name.lower() != label.lower():
+            anchored_queries.append(canonical_name)
+        if label.lower() in visual_query.lower() or canonical_name.lower() in visual_query.lower():
+            anchored_queries.append(visual_query)
         else:
-            must_match_terms = []
-
-        raw_forbid = raw.get("forbidden_terms")
-        if isinstance(raw_forbid, list):
-            forbidden_terms = [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_forbid if str(x).strip()][:4]
-        else:
-            forbidden_terms = []
-
-        # Keep queries STRICTLY anchored to the exact name/canonical_name — NEVER broad topic fallbacks!
-        primary_lower = canonical_name.lower()
-        name_lower = name.lower()
-        base_name_lower = name.split(",", 1)[0].strip().lower()
-        anchored_queries: list[str] = [canonical_name, name]
+            anchored_queries.append(f"{label} {visual_query}"[:95])
         for q in (raw.get("search_queries") or []):
             qc = re.sub(r"\s+", " ", str(q or "")).strip()[:80]
-            if not qc:
-                continue
-            ql = qc.lower()
-            if primary_lower in ql or name_lower in ql or (len(base_name_lower) >= 4 and base_name_lower in ql):
+            if qc and (label.lower() in qc.lower() or canonical_name.lower() in qc.lower()):
                 anchored_queries.append(qc)
         deduped_queries = list(dict.fromkeys(q for q in anchored_queries if q))[:4]
 
-        rank_num = int(raw.get("rank") or (5 - idx))
-        default_spoken = f"Number {rank_num}, {name}. {fact}." if fact else f"Number {rank_num}, {name}."
-        caption_text = re.sub(r"\s+", " ", str(raw.get("caption_text") or default_spoken)).strip()[:140]
-        tts_text = re.sub(r"\s+", " ", str(raw.get("tts_text") or caption_text)).strip()[:160]
+        raw_must = raw.get("must_match_terms")
+        must_match_terms = (
+            [re.sub(r"\s+", " ", str(x)).strip()[:40] for x in raw_must if str(x).strip()][:3]
+            if isinstance(raw_must, list)
+            else []
+        )
 
         items_out.append(
             {
                 "rank": rank_num,
-                "name": name,
+                "label": label,
+                "name": label,
                 "canonical_name": canonical_name,
                 "must_match_terms": must_match_terms,
                 "forbidden_terms": forbidden_terms,
-                "fact": fact,
+                "fact": caption_text,
                 "caption_text": caption_text,
                 "tts_text": tts_text,
-                "visual_cue": visual_cue,
-                "on_screen_text": on_screen_text,
+                "visual_query": visual_query,
+                "visual_cue": visual_query,
+                "subject_type": subject_type,
+                "on_screen_text": re.sub(r"\s+", " ", str(raw.get("on_screen_text") or label)).strip()[:36],
                 "search_queries": deduped_queries,
                 "sfx_cue": re.sub(r"\s+", " ", str(raw.get("sfx_cue") or "whoosh")).strip()[:32],
             }
         )
         if len(items_out) >= 5:
             break
-    if len(items_out) < 3:
-        raise ValueError("Gemini returned fewer than 3 unique listicle items.")
 
-    # Ensure clean countdown order: N..1
+    # NEVER pad off-topic filler just to hit 5; require at least 2 genuine matches.
+    if len(items_out) < 2:
+        raise ValueError(f"Listicle returned fewer than 2 verified items ({len(items_out)}).")
+
     items_out.sort(key=lambda x: x["rank"], reverse=True)
     for pos, item in enumerate(items_out):
         item["rank"] = len(items_out) - pos
 
-    raw_title = re.sub(r"\s+", " ", str(data.get("video_title") or topic)).strip()
-    if "#shorts" not in raw_title.lower():
-        raw_title = f"{raw_title[:82].strip()} #Shorts"
+    title = re.sub(r"\s+", " ", str(data.get("title") or data.get("video_title") or topic)).strip()[:90]
+    video_title = title if "#shorts" in title.lower() else f"{title[:82].strip()} #Shorts"
 
-    intro_raw = str(data.get("intro_title") or topic).strip().upper()
-    intro_lines = [ln.strip() for ln in intro_raw.replace("\\n", "\n").splitlines() if ln.strip()]
-    if len(intro_lines) == 1:
-        words = intro_lines[0].split()
-        mid = max(1, (len(words) + 1) // 2)
-        intro_lines = [" ".join(words[:mid]), " ".join(words[mid:])] if len(words) > 3 else intro_lines
-    intro_title = "\n".join(intro_lines[:2])
+    raw_hook = data.get("hook")
+    if isinstance(raw_hook, dict):
+        hook_cap_raw = str(raw_hook.get("caption_text") or data.get("hook_3s") or f"{title}!")
+        hook_tts_raw = str(raw_hook.get("tts_text") or hook_cap_raw)
+        hook_vq = re.sub(r"\s+", " ", str(raw_hook.get("visual_query") or items_out[-1]["visual_query"])).strip()[:95]
+        hook_st = _normalize_subject_type(raw_hook.get("subject_type"))
+        hook_forbid = _merge_forbidden_terms(raw_hook.get("forbidden_terms"))
+    else:
+        hook_cap_raw = str(raw_hook or data.get("hook_3s") or f"{title}!")
+        hook_tts_raw = hook_cap_raw
+        hook_vq = items_out[-1]["visual_query"]
+        hook_st = items_out[-1]["subject_type"]
+        hook_forbid = list(DEFAULT_VISUAL_FORBIDDEN_TERMS)
+
+    hook_cap = _check_complete_sentence(hook_cap_raw, "hook.caption_text")
+    hook_tts = _check_complete_sentence(hook_tts_raw, "hook.tts_text")
+    hook_wc = _count_words(hook_tts)
+    if strict and (hook_wc < 3 or hook_wc > 10):
+        raise ValueError(f"hook spoken word count {hook_wc} out of range (target 4-7): {hook_tts!r}")
+
+    raw_cta = data.get("cta")
+    if isinstance(raw_cta, dict):
+        cta_q_raw = str(raw_cta.get("comment_question") or data.get("comment_question") or "Which one surprised you most?")
+        cta_cap_raw = str(raw_cta.get("caption_text") or cta_q_raw)
+        cta_tts_raw = str(raw_cta.get("tts_text") or cta_cap_raw)
+    else:
+        cta_q_raw = str(data.get("comment_question") or "Which one surprised you most?")
+        cta_cap_raw = str(data.get("ending_takeaway") or cta_q_raw)
+        cta_tts_raw = cta_cap_raw
+
+    cta_q = _check_complete_sentence(cta_q_raw, "cta.comment_question")
+    cta_cap = _check_complete_sentence(cta_cap_raw, "cta.caption_text")
+    cta_tts = _check_complete_sentence(cta_tts_raw, "cta.tts_text")
+
+    total_spoken_words = _count_words(hook_tts) + sum(_count_words(it["tts_text"]) for it in items_out) + _count_words(cta_tts)
+    if strict and (total_spoken_words < 45 or total_spoken_words > 140):
+        raise ValueError(f"total spoken word count {total_spoken_words} outside safe Short range (target 85-125).")
+
+    intro_raw = str(title).upper()
+    words = intro_raw.split()
+    mid = max(1, (len(words) + 1) // 2)
+    intro_title = "\n".join([" ".join(words[:mid]), " ".join(words[mid:])]) if len(words) > 3 else intro_raw
 
     tags = _normalize_hashtags(data.get("hashtags"), topic)
     if "#shorts" not in {t.lower() for t in tags}:
@@ -1095,79 +1198,103 @@ def _normalize_listicle(data: dict[str, Any], topic: str) -> dict[str, Any]:
         else:
             tags.append("#Shorts")
 
-    hook_3s = re.sub(
-        r"\s+", " ", str(data.get("hook_3s") or data.get("hook") or f"{topic} — wait until #1!")
-    ).strip()
-    ending_takeaway = re.sub(
-        r"\s+",
-        " ",
-        str(data.get("ending_takeaway") or f"And that is why {topic.lower()} still amazes everyone — just like #5."),
-    ).strip()
-
     return {
         "format": "short",
-        "mode": "visual_listicle",
-        "chosen_topic": str(data.get("chosen_topic") or topic).strip(),
-        "video_title": raw_title,
+        "mode": "showrunner_listicle",
+        "title": title,
+        "chosen_topic": topic,
+        "video_title": video_title,
         "intro_title": intro_title,
-        "hook_3s": hook_3s,
+        "hook": {
+            "caption_text": hook_cap,
+            "tts_text": hook_tts,
+            "visual_query": hook_vq,
+            "subject_type": hook_st,
+            "forbidden_terms": hook_forbid,
+        },
+        "hook_3s": hook_cap,
         "pacing_sec": LISTICLE_ITEM_SEC,
-        "ending_takeaway": ending_takeaway,
+        "cta": {
+            "caption_text": cta_cap,
+            "tts_text": cta_tts,
+            "comment_question": cta_q,
+        },
+        "ending_takeaway": cta_cap,
         "outro_cta": "FOLLOW FOR MORE",
-        "comment_question": str(data.get("comment_question") or "Which one surprised you the most?").strip(),
+        "comment_question": cta_q,
         "hashtags": tags,
+        "total_spoken_words": total_spoken_words,
         "items": items_out,
     }
 
 
 def _build_offline_listicle(topic: str) -> dict[str, Any]:
-    """Deterministic Top-5 visual listicle ONLY used for local --test-offline FFmpeg verification."""
+    """Deterministic Top-5 showrunner listicle ONLY used for local --test-offline FFmpeg verification."""
     return _normalize_listicle(
         {
-            "chosen_topic": topic,
-            "video_title": topic,
-            "intro_title": "5 MOST EXPENSIVE\nPLACES IN THE WORLD",
-            "comment_question": "Which one would you visit first?",
-            "hashtags": ["#ExpensivePlaces", "#Top5", "#WorldFacts", "#Shorts"],
+            "title": topic or "5 Cities Carved Straight Into Living Rock",
+            "hook": {
+                "caption_text": "Five cities carved straight into rock!",
+                "tts_text": "Five cities carved straight into rock!",
+                "visual_query": "Petra Al-Khazneh sandstone facade",
+                "subject_type": "real_photo",
+                "forbidden_terms": ["watercolor", "sketch", "cartoon", "costume", "green screen"],
+            },
             "items": [
                 {
                     "rank": 5,
-                    "name": "Monaco",
-                    "fact": "About 1 in 3 residents here is a millionaire",
-                    "search_queries": ["Monaco harbor luxury", "Monaco skyline"],
-                    "sfx_cue": "whoosh",
+                    "label": "Vardzia",
+                    "caption_text": "Number five, Vardzia — Georgia's cave monastery hollowed straight out of sheer cliffside rock.",
+                    "tts_text": "Number five, VAR-dzee-uh — Georgia's cave monastery hollowed straight out of sheer cliffside rock.",
+                    "visual_query": "Vardzia cave monastery Georgia cliff",
+                    "subject_type": "real_photo",
+                    "forbidden_terms": ["watercolor", "sketch", "cartoon"],
                 },
                 {
                     "rank": 4,
-                    "name": "The One, Bel Air",
-                    "fact": "Mega mansion with 21 bedrooms and 5 pools",
-                    "search_queries": ["luxury mansion pool", "Bel Air home"],
-                    "sfx_cue": "chime",
+                    "label": "Ellora Kailash",
+                    "caption_text": "Number four, Kailash Temple at Ellora — carved top-down from one solid basalt cliff.",
+                    "tts_text": "Number four, kye-LAHSH Temple at eh-LOH-rah — carved top-down from one solid buh-SAWLT cliff.",
+                    "visual_query": "Kailasa Temple Ellora Caves India",
+                    "subject_type": "drone",
+                    "forbidden_terms": ["watercolor", "sketch", "cartoon"],
                 },
                 {
                     "rank": 3,
-                    "name": "Villa Leopolda",
-                    "fact": "Historic French Riviera estate valued near $750M",
-                    "search_queries": ["French Riviera villa", "Mediterranean palace"],
-                    "sfx_cue": "whoosh",
+                    "label": "Lalibela",
+                    "caption_text": "Number three, Lalibela — eleven Ethiopian churches chiseled deep beneath solid volcanic bedrock.",
+                    "tts_text": "Number three, lah-lee-BEH-lah — eleven Ethiopian churches chiseled deep beneath solid volcanic bedrock.",
+                    "visual_query": "Church of Saint George Lalibela Ethiopia",
+                    "subject_type": "drone",
+                    "forbidden_terms": ["watercolor", "sketch", "cartoon"],
                 },
                 {
                     "rank": 2,
-                    "name": "Antilia, Mumbai",
-                    "fact": "27-story private tower home worth about $2 billion",
-                    "search_queries": ["Mumbai skyscraper tower", "modern skyscraper night"],
-                    "sfx_cue": "boom",
+                    "label": "Abu Simbel",
+                    "caption_text": "Number two, Abu Simbel — colossal Egyptian temples cut directly into Nubian sandstone cliffs.",
+                    "tts_text": "Number two, ah-boo sim-BEL — colossal Egyptian temples cut directly into Nubian sandstone cliffs.",
+                    "visual_query": "Abu Simbel Great Temple Egypt",
+                    "subject_type": "real_photo",
+                    "forbidden_terms": ["watercolor", "sketch", "cartoon"],
                 },
                 {
                     "rank": 1,
-                    "name": "Buckingham Palace",
-                    "fact": "775 royal rooms valued above $4.9 billion",
-                    "search_queries": ["Buckingham Palace London", "royal palace architecture"],
-                    "sfx_cue": "chime",
+                    "label": "Petra",
+                    "caption_text": "Number one, Petra's Al-Khazneh — a glowing rose-red treasury sculpted into desert canyon rock.",
+                    "tts_text": "Number one, PEH-trah's ahl-KAHZ-neh — a glowing rose-red treasury sculpted into desert canyon rock.",
+                    "visual_query": "Petra Al-Khazneh Jordan canyon",
+                    "subject_type": "real_photo",
+                    "forbidden_terms": ["watercolor", "sketch", "cartoon"],
                 },
             ],
+            "cta": {
+                "caption_text": "Which carved wonder surprised you most?",
+                "tts_text": "Which carved wonder surprised you most?",
+                "comment_question": "Which carved wonder would you explore first?",
+            },
         },
-        topic,
+        topic or "5 Cities Carved Straight Into Living Rock",
+        strict=False,
     )
 
 
@@ -1288,33 +1415,30 @@ def _build_safe_zone_drawtext_filters(
         )
 
     if card_type == "intro":
-        # 0:00 - 0:02 Intro Hook (ALWAYS FIRST)
-        _add_line(f"TOP {total_items}", y_px=450, fontsize=44, fontcolor="0xFACC15", bold=True, fade_in_start=0.0, fade_in_dur=0.28)
+        # 0.0s - 2.0s ONLY: hook title banner is NEVER persistent behind items #5-#1!
+        _add_line(f"TOP {total_items}", y_px=450, fontsize=44, fontcolor="0xFACC15", bold=True, fade_in_start=0.0, fade_in_dur=0.22)
         intro_lines = [ln.strip() for ln in str(title or "").splitlines() if ln.strip()]
         if len(intro_lines) == 1:
             intro_lines = _wrap_text_lines(intro_lines[0], max_chars=22, max_lines=2)
         for i, ln in enumerate(intro_lines[:2]):
-            _add_line(ln.upper(), y_px=820 + i * 90, fontsize=46 if len(ln) > 20 else 54, fontcolor="white", bold=True, fade_in_start=0.08, fade_in_dur=0.35)
+            _add_line(ln.upper(), y_px=820 + i * 90, fontsize=46 if len(ln) > 20 else 54, fontcolor="white", bold=True, fade_in_start=0.06, fade_in_dur=0.28)
     elif card_type == "item":
-        # Top Banner/Header: y=450 (strictly >= 400)
-        header_lines = _wrap_text_lines(subline.upper(), max_chars=28, max_lines=2)
-        for i, ln in enumerate(header_lines):
-            _add_line(ln, y_px=450 + i * 62, fontsize=30, fontcolor="white", bold=True, fade_in_start=0.0, fade_in_dur=0.28)
+        # Clean overlay rule: NO persistent hook/title banner behind items #5-#1!
         # Rank Number (#5, #4, ...): x=(w-text_w)/2:y=780
-        _add_line(f"#{rank}", y_px=780, fontsize=64, fontcolor="0xFACC15", bold=True, fade_in_start=0.05, fade_in_dur=0.30)
-        # Main Item Title: x=(w-text_w)/2:y=880
+        _add_line(f"#{rank}", y_px=780, fontsize=64, fontcolor="0xFACC15", bold=True, fade_in_start=0.05, fade_in_dur=0.28)
+        # Item Label: x=(w-text_w)/2:y=880
         title_upper = re.sub(r"\s+", " ", str(title or "")).strip().upper()
         title_size = 38 if len(title_upper) > 22 else (44 if len(title_upper) > 17 else 52)
-        _add_line(title_upper, y_px=880, fontsize=title_size, fontcolor="white", bold=True, fade_in_start=0.14, fade_in_dur=0.38)
-        # Description Text: x=(w-text_w)/2:y=980 (never below y=1200/1250)
-        fact_lines = _wrap_text_lines(fact, max_chars=32, max_lines=3)
+        _add_line(title_upper, y_px=880, fontsize=title_size, fontcolor="white", bold=True, fade_in_start=0.12, fade_in_dur=0.32)
+        # Exact caption_text (never overwritten by ASR/STT): x=(w-text_w)/2:y=980 (stays <= 1185)
+        fact_lines = _wrap_text_lines(fact, max_chars=34, max_lines=3)
         for i, ln in enumerate(fact_lines):
-            _add_line(ln, y_px=980 + i * 66, fontsize=33, fontcolor="0xF8FAFC", bold=False, fade_in_start=0.35, fade_in_dur=0.45)
-    else:  # outro (0:27 - 0:30, strictly inside safe zone)
-        _add_line("FOLLOW FOR MORE", y_px=820, fontsize=58, fontcolor="white", bold=True, fade_in_start=0.05, fade_in_dur=0.35)
+            _add_line(ln, y_px=980 + i * 62, fontsize=30, fontcolor="0xF8FAFC", bold=False, fade_in_start=0.22, fade_in_dur=0.35)
+    else:  # Dedicated CTA end-card beat (1.5-2.0s, zero collision with last item caption)
+        _add_line("FOLLOW FOR MORE", y_px=820, fontsize=58, fontcolor="white", bold=True, fade_in_start=0.05, fade_in_dur=0.25)
         prompt_lines = _wrap_text_lines(subline, max_chars=26, max_lines=3)
         for i, ln in enumerate(prompt_lines):
-            _add_line(ln, y_px=940 + i * 66, fontsize=34, fontcolor="0xFACC15", bold=True, fade_in_start=0.25, fade_in_dur=0.40)
+            _add_line(ln, y_px=940 + i * 62, fontsize=34, fontcolor="0xFACC15", bold=True, fade_in_start=0.18, fade_in_dur=0.30)
 
     return ",".join(filters)
 
@@ -2263,8 +2387,10 @@ def run_visual_short_pipeline(
                 )
 
             items = listicle["items"]
-            (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
-            log(f"Listicle ready: '{listicle['video_title']}' ({len(items)} unique items -> FOLLOW FOR MORE)")
+            strict_json = _to_strict_showrunner_json(listicle)
+            (out_dir / "script.json").write_text(json.dumps(strict_json, indent=2, ensure_ascii=False), encoding="utf-8")
+            (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2, ensure_ascii=False), encoding="utf-8")
+            log(f"Listicle ready: '{listicle['video_title']}' ({len(items)} verified items, {listicle.get('total_spoken_words', 0)} words -> FOLLOW FOR MORE)")
 
             if dry_run:
                 log("Dry-run complete — blueprint saved to output/blueprint.json.")
@@ -2382,17 +2508,18 @@ def run_visual_short_pipeline(
         bgm_id = chosen_bgm_id
         used_urls = chosen_used_urls
 
-        # Update saved blueprint with the exact verified media match per item
-        (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2), encoding="utf-8")
+        # Update saved strict script.json and runtime blueprint.json with verified media matches
+        (out_dir / "script.json").write_text(json.dumps(_to_strict_showrunner_json(listicle), indent=2, ensure_ascii=False), encoding="utf-8")
+        (out_dir / "blueprint.json").write_text(json.dumps(listicle, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        intro_bg = item_media_list[-1]   # #1 item visual opens the 0:00-0:02 hook
-        outro_bg = item_media_list[0]    # #5 item visual closes the 0:27-0:30 outro (smooth loop)
+        intro_bg = item_media_list[-1]   # strongest #1 visual opens the 0.0-2.0s hook banner
+        outro_bg = item_media_list[0]    # #5 visual closes the dedicated CTA end-card beat
 
-        intro_target = 2.0 if test_offline else LISTICLE_INTRO_SEC   # 0:00 - 0:02
-        item_target = 2.0 if test_offline else LISTICLE_ITEM_SEC     # 5 items x 5s = 25s (0:02 - 0:27)
-        outro_target = 3.0 if test_offline else LISTICLE_OUTRO_SEC   # 0:27 - 0:30
+        intro_target = 2.0 if test_offline else LISTICLE_INTRO_SEC   # 0.0s - 2.0s hook banner ONLY
+        item_target = 2.0 if test_offline else LISTICLE_ITEM_SEC     # comfortable per-item slot (expands smoothly so zero cutoffs)
+        outro_target = 1.8 if test_offline else LISTICLE_OUTRO_SEC   # dedicated 1.5-2.0s CTA end-card beat
 
-        # Synthesize one full natural Kokoro ONNX beat per card (intro, #5..#1, outro)
+        # Synthesize one full, grammatically complete Kokoro ONNX beat per card (uses tts_text; displays caption_text)
         vo_dir = work_dir / "voice_beats"
         vo_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2425,23 +2552,29 @@ def run_visual_short_pipeline(
             log(f"  [short-vo] {label}: voice={chosen_voice} speed={chosen_speed:.2f} dur={fit_dur:.2f}s card={card_dur:.2f}s [{engine}]")
             return fit_wav, fit_dur, card_dur
 
+        hook_obj = listicle["hook"]
         intro_vo_wav, _, intro_dur = _synth_short_beat(
-            "intro",
-            listicle["hook_3s"],
-            listicle["hook_3s"],
+            "hook",
+            hook_obj["tts_text"],
+            hook_obj["caption_text"],
             intro_target,
-            "00_intro",
+            "00_hook",
         )
         item_vo_info: list[tuple[Path, float, float]] = []
         for idx, item in enumerate(items, start=1):
-            default_line = f"Number {item['rank']}, {item['name']}. {item['fact']}."
-            cap_line = item.get("caption_text") or default_line
-            tts_line = item.get("tts_text") or cap_line
+            cap_line = item["caption_text"]
+            tts_line = item["tts_text"]
             item_vo_info.append(
-                _synth_short_beat(f"#{item['rank']} {item['name']}", tts_line, cap_line, item_target, f"{idx:02d}_item")
+                _synth_short_beat(f"#{item['rank']} {item['label']}", tts_line, cap_line, item_target, f"{idx:02d}_item")
             )
-        outro_line = listicle["ending_takeaway"] or "Follow for more!"
-        outro_vo_wav, _, outro_dur = _synth_short_beat("outro", outro_line, outro_line, outro_target, "99_outro")
+        cta_obj = listicle["cta"]
+        outro_vo_wav, _, outro_dur = _synth_short_beat(
+            "cta",
+            cta_obj["tts_text"],
+            cta_obj["caption_text"],
+            outro_target,
+            "99_cta",
+        )
 
         segments: list[Path] = []
         sfx_events: list[tuple[float, Path]] = []
@@ -2449,7 +2582,7 @@ def run_visual_short_pipeline(
         beat_events: list[tuple[float, Path]] = []
         cursor = 0.0
 
-        # 1. 0:00 - 0:02 Intro Hook Card (ALWAYS FIRST — never at the end)
+        # 1. 0.0s - 2.0s Hook Title Banner (ONLY on intro — NEVER persistent behind items #5-#1)
         intro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
             card_type="intro",
@@ -2471,7 +2604,7 @@ def run_visual_short_pipeline(
             sfx_events.append((0.05, Path(intro_sfx["path"])))
         cursor += intro_dur
 
-        # 2. 0:02 - 0:27 Countdown Item Cards (#5 -> #1)
+        # 2. Item Cards (#N -> #1) — NO persistent hook banner; displays exact caption_text cleanly
         for idx, (item, media, (item_vo_wav, _, item_dur)) in enumerate(zip(items, item_media_list, item_vo_info), start=1):
             item_dt = _build_safe_zone_drawtext_filters(
                 text_dir,
@@ -2479,18 +2612,17 @@ def run_visual_short_pipeline(
                 width=width,
                 height=height,
                 duration_sec=item_dur,
-                title=item["name"],
+                title=item["label"],
                 rank=item["rank"],
                 total_items=len(items),
-                fact=item["fact"],
-                subline=listicle["chosen_topic"],
+                fact=item["caption_text"],
                 prefix=f"item_{idx:02d}",
             )
             card_mp4 = work_dir / f"card_{idx:02d}.mp4"
             has_a = _render_listicle_visual_card(media, item_dt, "item", item_dur, card_mp4, width, height, idx)
             if has_a:
                 audio_windows.append((cursor, cursor + item_dur))
-                log(f"    -> keeping real video audio on #{item['rank']} '{item['name']}'")
+                log(f"    -> keeping real video audio on #{item['rank']} '{item['label']}'")
             beat_events.append((cursor + 0.08, item_vo_wav))
             segments.append(card_mp4)
 
@@ -2499,7 +2631,7 @@ def run_visual_short_pipeline(
                 sfx_events.append((cursor + 0.05, Path(sfx_info["path"])))
             cursor += item_dur
 
-        # 3. 0:27 - 0:30 Outro Card ("FOLLOW FOR MORE" — ZERO SFX after outro start!)
+        # 3. Dedicated CTA End-Card Beat (1.5-2.0s min — ZERO collision with last item caption, ZERO post-outro SFX)
         outro_start = cursor
         outro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
@@ -2507,7 +2639,7 @@ def run_visual_short_pipeline(
             width=width,
             height=height,
             duration_sec=outro_dur,
-            subline=listicle["comment_question"],
+            subline=cta_obj["comment_question"],
             prefix="outro",
         )
         outro_mp4 = work_dir / "card_99_outro.mp4"
