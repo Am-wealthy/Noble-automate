@@ -27,6 +27,25 @@ on:
           - "3"
           - "4"
         default: auto
+      kokoro_voice:
+        description: "Kokoro ONNX voice (long-form narration)"
+        required: false
+        type: choice
+        options:
+          - am_michael
+          - bm_george
+          - af_heart
+        default: am_michael
+      kokoro_speed:
+        description: "Kokoro speech speed (1.02 - 1.05 recommended)"
+        required: false
+        type: choice
+        options:
+          - "1.03"
+          - "1.02"
+          - "1.04"
+          - "1.05"
+        default: "1.03"
       publish_delay_minutes:
         description: "Manual runs: minutes ahead to schedule YouTube publish (0 = private draft)"
         required: false
@@ -94,12 +113,35 @@ jobs:
           pip install --upgrade pip
           pip install --upgrade \
             google-genai \
-            edge-tts \
-            gTTS \
+            kokoro-onnx \
+            soundfile \
             pillow \
             google-api-python-client \
             google-auth \
             google-auth-oauthlib
+
+      - name: Cache Kokoro ONNX voice model
+        uses: actions/cache@v4
+        with:
+          path: models/kokoro
+          key: kokoro-onnx-v1.0
+
+      - name: Download Kokoro ONNX model files if missing
+        run: |
+          mkdir -p models/kokoro
+          if [ ! -f models/kokoro/kokoro-v1.0.onnx ]; then
+            echo "Downloading kokoro-v1.0.onnx..."
+            curl -fL --retry 3 --retry-delay 2 \
+              -o models/kokoro/kokoro-v1.0.onnx \
+              https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
+          fi
+          if [ ! -f models/kokoro/voices-v1.0.bin ]; then
+            echo "Downloading voices-v1.0.bin..."
+            curl -fL --retry 3 --retry-delay 2 \
+              -o models/kokoro/voices-v1.0.bin \
+              https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+          fi
+          ls -lh models/kokoro/
 
       - name: Restore video history cache (prevents duplicate topics & clips)
         uses: actions/cache@v4
@@ -119,6 +161,8 @@ jobs:
           VIDEO_FORMAT: ${{ inputs.format || 'short' }}
           TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
           BGM_TRACK: ${{ inputs.bgm_track || 'auto' }}
+          KOKORO_VOICE: ${{ inputs.kokoro_voice || 'am_michael' }}
+          KOKORO_SPEED: ${{ inputs.kokoro_speed || '1.03' }}
           PUBLISH_DELAY_MINUTES: ${{ inputs.publish_delay_minutes || '60' }}
           SCHEDULE_CRON: ${{ github.event.schedule || '' }}
           NOTIFY_SUBSCRIBERS: ${{ inputs.notify_subscribers || 'false' }}

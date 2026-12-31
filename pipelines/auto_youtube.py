@@ -45,9 +45,18 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from open_media_fetcher import fetch_best_sfx, fetch_best_visual_media  # noqa: E402
 from voiceover_guard import (  # noqa: E402
+    DEFAULT_KOKORO_SPEED,
+    DEFAULT_KOKORO_VOICE,
+    NORMAL_PAUSE_MS,
+    REVEAL_PAUSE_MS,
+    apply_studio_vocal_chain,
+    build_weighted_caption_cues,
     clamp_cues_to_audio_duration,
+    clamp_pause_ms,
+    concat_beats_with_pauses,
+    normalize_voice_and_speed,
     probe_stream_duration,
-    synthesize_reliable_voiceover,
+    synthesize_beat_voiceover,
     verify_audio_matches_video,
 )
 
@@ -125,8 +134,9 @@ SHORT_BGM_TRACKS = (
     },
 )
 
-DEFAULT_VOICE = "en-US-AndrewMultilingualNeural"
-SHORT_VOICE = "en-US-ChristopherNeural"
+DEFAULT_VOICE = DEFAULT_KOKORO_VOICE
+DEFAULT_SPEED = DEFAULT_KOKORO_SPEED
+LONGFORM_BGM_DB = -24  # subtle bed strictly inside -22 dB to -26 dB with gentle speech ducking
 FPS = 30
 XFADE_COMP_SEC = 0.0  # concat pipeline keeps exact scene-locked audio duration
 
@@ -388,13 +398,26 @@ def generate_script_with_gemini(
     client = _make_genai_client(api_key)
     prompt = f"""Write ONE completely original Long-Form educational YouTube script strictly about: "{topic}"
 
+WRITE FOR THE EAR, NOT THE EYE (strictly topic-agnostic — applies to ANY niche):
+- Straight to the point. Zero filler, zero fluff, zero throat-clearing intros.
+- Every chapter MUST deliver genuinely new, surprising knowledge the viewer didn't know before.
+- End every chapter with a crisp, satisfying closing line that lands the point cleanly before moving seamlessly to the next point.
+- Make the pacing captivating, irresistible, and deeply professional — hold viewers strictly through curiosity, fresh insight, and momentum (NEVER beg or persuade them to stay, subscribe, or keep watching).
+- Use natural contractions everywhere appropriate (`don't`, `it's`, `can't`, `there's`, `you'll`, `we're`, `that's`, `isn't`).
+- Vary sentence length deliberately: mix short 3–6 word punchy lines with medium flowing sentences. Never write monotonous textbook blocks.
+- Use punctuation (`—`, `...`, commas) to guide natural breathing and dramatic pauses before key reveals.
+- For EVERY scene, output BOTH:
+  * `caption_text`: exact spelling for clean on-screen subtitles.
+  * `tts_text`: natural phonetic respelling ONLY when there is a tricky proper noun, foreign name, acronym, or technical/medical term so Kokoro ONNX pronounces it cleanly; otherwise copy `caption_text` exactly.
+- Mark `is_major_reveal: true` ONLY on a chapter right BEFORE a major twist/reveal (adds a 300–400 ms dramatic pause; normal chapters get a tight 150–250 ms pause).
+
 Include all of these (do not skip any):
 - Chosen Topic: "{topic}"
 - Clickable Title: short, clear title with the main topic keyword
 - Thumbnail Idea: simple high-contrast visual concept + 2-3 bold words
-- 5-Second Hook: 1 punchy sentence delivering the title's promise + strongest visual right away
-- Chapters & Scenes: 5 distinct chapters, 2-4 crisp scenes each (~4s visual pacing), pairing short direct narration with exact real-world [VISUAL / B-ROLL] cues, bold on-screen highlights, and subtle [SFX / MUSIC] cues
-- Ending & Comment Prompt: 1-sentence main takeaway + 1 easy question to boost comments
+- 5-Second Hook: 1 punchy line delivering the title's promise immediately
+- Chapters & Scenes: 5 distinct chapters, 2-4 crisp scenes each (~4s visual pacing), pairing ear-first narration with exact real-world [VISUAL / B-ROLL] cues, bold on-screen highlights, and subtle Wikimedia [SFX / MUSIC] cues
+- Ending & Comment Prompt: 1-sentence main takeaway + 1 easy question to spark comments
 - Hashtags: 3-5 specific hashtags matching the exact topic
 
 Return ONLY valid JSON (no markdown fences, no commentary):
@@ -402,16 +425,19 @@ Return ONLY valid JSON (no markdown fences, no commentary):
   "chosen_topic": "{topic}",
   "video_title": "Short clickable title under 65 chars with main keyword",
   "thumbnail_idea": {{"visual": "High-contrast visual concept", "words": "2-3 BOLD WORDS"}},
-  "hook_5s": "1 punchy sentence delivering the title's promise.",
+  "hook_5s": "1 punchy spoken hook line with natural contractions.",
   "ending_takeaway": "1-sentence main takeaway",
-  "comment_question": "1 easy question to boost comments",
+  "comment_question": "1 easy question to spark comments",
   "hashtags": ["#TopicTag1", "#TopicTag2", "#TopicTag3"],
   "chapters": [
     {{
       "chapter_title": "Short Chapter Title",
+      "is_major_reveal": false,
+      "pause_after_ms": 200,
       "scenes": [
         {{
-          "narration": "Short direct spoken line (10-16 words for fast pacing).",
+          "caption_text": "Exact spelling for subtitles — punchy, conversational, contractions used.",
+          "tts_text": "Exact phonetic spelling if any tricky proper noun/term, else identical to caption_text.",
           "visual_cue": "Exact real-world B-roll or image query searchable on stock libraries",
           "on_screen_text": "2-5 WORD HIGHLIGHT",
           "sfx_music_cue": "whoosh or rumble or chime or tick"
@@ -462,12 +488,17 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
     for ch_idx, ch in enumerate(data.get("chapters") or [], start=1):
         scenes_out: list[dict[str, str]] = []
         for sc in ch.get("scenes") or []:
-            narration = re.sub(r"\s+", " ", str(sc.get("narration") or "")).strip()
-            if not narration:
+            caption_text = re.sub(r"\s+", " ", str(sc.get("caption_text") or sc.get("narration") or "")).strip()
+            tts_text = re.sub(r"\s+", " ", str(sc.get("tts_text") or caption_text)).strip()
+            if not caption_text and not tts_text:
                 continue
+            caption_text = caption_text or tts_text
+            tts_text = tts_text or caption_text
             scenes_out.append(
                 {
-                    "narration": narration,
+                    "narration": caption_text,
+                    "caption_text": caption_text,
+                    "tts_text": tts_text,
                     "visual_cue": re.sub(r"\s+", " ", str(sc.get("visual_cue") or topic)).strip()[:120],
                     "on_screen_text": re.sub(r"\s+", " ", str(sc.get("on_screen_text") or "")).strip()[:40],
                     "sfx_music_cue": re.sub(r"\s+", " ", str(sc.get("sfx_music_cue") or "whoosh")).strip()[:40],
@@ -475,9 +506,17 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
             )
         if scenes_out:
             ch_title = re.sub(r"\s+", " ", str(ch.get("chapter_title") or f"Section {ch_idx}")).strip()
+            is_reveal = bool(ch.get("is_major_reveal"))
+            raw_pause = ch.get("pause_after_ms")
+            try:
+                pause_val = int(raw_pause) if raw_pause is not None else (REVEAL_PAUSE_MS if is_reveal else NORMAL_PAUSE_MS)
+            except (TypeError, ValueError):
+                pause_val = REVEAL_PAUSE_MS if is_reveal else NORMAL_PAUSE_MS
             chapters_out.append(
                 {
                     "chapter_title": ch_title,
+                    "is_major_reveal": is_reveal,
+                    "pause_after_ms": clamp_pause_ms(pause_val, is_major_reveal=is_reveal),
                     "scenes": scenes_out,
                 }
             )
@@ -495,7 +534,7 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
         thumb = {"visual": f"High-contrast hero shot of {topic}", "words": "HOW IT WORKS"}
 
     hook = re.sub(
-        r"\s+", " ", str(data.get("hook_5s") or data.get("hook") or f"Here is the truth about {topic}.")
+        r"\s+", " ", str(data.get("hook_5s") or data.get("hook") or f"Here's the real story behind {topic}.")
     ).strip()
 
     return {
@@ -513,34 +552,52 @@ def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> di
 
 
 def _build_offline_test_script(topic: str, video_format: str) -> dict[str, Any]:
-    """Deterministic 2-scene script ONLY used for local --test-offline FFmpeg verification."""
+    """Deterministic 2-beat script ONLY used for local --test-offline FFmpeg verification."""
     return _normalize_script(
         {
             "chosen_topic": topic,
             "video_title": f"{topic[:55]} #Shorts" if video_format == "short" else topic[:65],
             "thumbnail_idea": {"visual": "Bold rocket engine flame cutaway", "words": "PURE PHYSICS"},
-            "hook_5s": "A rocket leaves Earth by throwing hot gas backward as fast as possible.",
-            "ending_takeaway": "Every push backward creates an equal push upward.",
+            "hook_5s": "It shouldn't even lift off... yet it punches straight into orbit.",
+            "ending_takeaway": "Every push backward buys an equal push up.",
             "comment_question": "Which machine should we break down next?",
             "hashtags": ["#Rockets", "#Science", "#HowItWorks"],
             "chapters": [
                 {
                     "chapter_title": "Equal and Opposite",
+                    "is_major_reveal": True,
+                    "pause_after_ms": 350,
                     "scenes": [
                         {
-                            "narration": "A rocket leaves Earth by throwing hot gas backward as fast as possible.",
+                            "caption_text": "It doesn't push off the ground. A rocket throws blazing hot gas backward—hard.",
+                            "tts_text": "It doesn't push off the ground. A rocket throws blazing hot gas backward — hard.",
                             "visual_cue": "rocket launch engine flame",
                             "on_screen_text": "EQUAL AND OPPOSITE",
                             "sfx_music_cue": "whoosh",
                         },
                         {
-                            "narration": "That massive push downward shoves the entire rocket straight up toward space.",
+                            "caption_text": "That's the whole secret. No air required.",
+                            "tts_text": "That's the whole secret. No air required.",
                             "visual_cue": "space rocket rising sky",
-                            "on_screen_text": "THRUST LIFTS OFF",
+                            "on_screen_text": "NO AIR NEEDED",
                             "sfx_music_cue": "impact",
                         },
                     ],
-                }
+                },
+                {
+                    "chapter_title": "Straight to Orbit",
+                    "is_major_reveal": False,
+                    "pause_after_ms": 200,
+                    "scenes": [
+                        {
+                            "caption_text": "Every pound of thrust going down... shoves the entire ship straight up.",
+                            "tts_text": "Every pound of thrust going down... shoves the entire ship straight up.",
+                            "visual_cue": "rocket rising through clouds",
+                            "on_screen_text": "THRUST LIFTS OFF",
+                            "sfx_music_cue": "chime",
+                        },
+                    ],
+                },
             ],
         },
         topic,
@@ -610,6 +667,11 @@ STRICT ACCURACY & ON-TOPIC RULES (NEVER violate these):
 - Provide `must_match_terms`: 1-2 short identifying keywords from `canonical_name` that MUST appear in a video or photo's title/tags/description to prove it really shows this exact item.
 - Provide `forbidden_terms`: 0-3 homonym trap words to reject if relevant (e.g. for "Monaco" -> ["monaco car", "monaco shirt"]; otherwise []).
 
+EAR-FIRST WRITING & RETENTION RULES (topic-agnostic):
+- Straight to the point with fresh, surprising knowledge in every single item (never generic filler).
+- Use natural contractions (`don't`, `it's`, `can't`, `there's`, `you'll`), mix short 3–6 word punchy lines with medium flowing sentences, and use `—` / `...` / commas for natural breathing pauses.
+- End each point with a crisp closing insight that naturally bridges to the next point — captivating and irresistible WITHOUT begging or persuading viewers to stay.
+
 Include ALL of these (do not skip any):
 1. Chosen Topic: "{topic}"
 2. Clickable Title: short, clear title with the main topic keyword
@@ -619,10 +681,10 @@ Include ALL of these (do not skip any):
    - `canonical_name`: exact Wikipedia/official name of that exact place/species/object
    - `must_match_terms`: 1-2 exact words proving a clip/photo is truly this item
    - `forbidden_terms`: optional list of trap words to reject
-   - `fact`: short 5-10 word TRUE educational fact
+   - `fact`: short 5-10 word TRUE, surprising educational fact (written straight to the point)
    - `visual_cue`: exact camera/visual shot description
    - `on_screen_text`: 2-4 bold highlight words
-   - `sfx_cue`: subtle sound effect cue (`whoosh`, `chime`, `boom`, `splash`, `wind`, etc.)
+   - `sfx_cue`: subtle Wikimedia sound effect cue (`whoosh`, `chime`, `boom`, `splash`, `wind`, etc.)
    - `search_queries`: 3 exact search queries ALL containing `canonical_name`
 5. Ending & Comment Prompt:
    - `ending_takeaway`: 1 short sentence main takeaway written so it loops smoothly back into the hook!
@@ -1492,6 +1554,186 @@ def _render_scene_segment(
     subprocess.run(cmd, check=True, timeout=180)
 
 
+def _render_silent_visual_scene(
+    media: dict[str, Any],
+    cues: list[tuple[float, float, str]],
+    on_screen_text: str,
+    duration_sec: float,
+    out_mp4: Path,
+    width: int,
+    height: int,
+    is_short: bool,
+    scene_index: int,
+    work_dir: Path,
+) -> bool:
+    """Render one HD visual scene with synced ASS captions and optional soft source-clip ambience.
+
+    Voiceover is intentionally NOT muxed per scene — the full-chapter Kokoro track is stitched
+    with tight pauses and mastered through the studio vocal chain before final muxing.
+    Returns True if the scene carries soft real source-clip audio.
+    """
+    safe_dur = max(0.8, round(duration_sec, 3))
+    ass_path = work_dir / f"scene_{scene_index:03d}.ass"
+    _write_ass_subtitles(ass_path, clamp_cues_to_audio_duration(cues, safe_dur), on_screen_text, width, height, is_short)
+    ass_escaped = _escape_ffmpeg_filter_path(ass_path)
+
+    media_path = Path(media["path"])
+    is_video = media.get("media_type") == "video"
+    keep_clip_audio = is_video and _has_audio_stream(media_path)
+    frames = max(24, int(round(safe_dur * FPS)))
+
+    if is_video:
+        inputs = ["-stream_loop", "-1", "-i", str(media_path)]
+        v_chain = (
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},fps={FPS},trim=0:{safe_dur:.3f},setpts=PTS-STARTPTS,"
+            f"ass='{ass_escaped}',format=yuv420p[vout]"
+        )
+    else:
+        zoom_expr = (
+            "min(zoom+0.0009,1.10)" if scene_index % 2 == 0 else "if(eq(on,1),1.10,max(1.0,zoom-0.0009))"
+        )
+        inputs = ["-loop", "1", "-i", str(media_path)]
+        v_chain = (
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},"
+            f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={FPS},"
+            f"trim=0:{safe_dur:.3f},setpts=PTS-STARTPTS,ass='{ass_escaped}',format=yuv420p[vout]"
+        )
+
+    if keep_clip_audio:
+        a_chain = (
+            f"[0:a]aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"volume=0.14,afade=t=in:st=0:d=0.15,afade=t=out:st={max(0.15, safe_dur - 0.25):.3f}:d=0.25,"
+            f"apad=whole_dur={safe_dur:.3f},atrim=0:{safe_dur:.3f}[aout]"
+        )
+        cmd = [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            *inputs,
+            "-filter_complex", f"{v_chain};{a_chain}",
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS),
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-t", f"{safe_dur:.3f}",
+            str(out_mp4),
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            *inputs,
+            "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={safe_dur:.3f}",
+            "-filter_complex", f"{v_chain};[1:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS[aout]",
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS),
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-t", f"{safe_dur:.3f}",
+            str(out_mp4),
+        ]
+    subprocess.run(cmd, check=True, timeout=180)
+    return keep_clip_audio
+
+
+def _mux_longform_studio_master(
+    segments: list[Path],
+    mastered_voice_wav: Path,
+    bgm_path: Path | None,
+    sfx_events: list[tuple[float, Path]],
+    total_dur: float,
+    out_mp4: Path,
+    bgm_db: int = LONGFORM_BGM_DB,
+) -> None:
+    """Mux visual track + studio-mastered continuous Kokoro voiceover + -24 dB ducked BGM + Wikimedia SFX."""
+    if not segments:
+        raise ValueError("No segments to concatenate.")
+    safe_total = max(1.0, round(total_dur, 3))
+    clamped_bgm_db = max(-26, min(-22, int(bgm_db)))
+
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+        list_file = Path(fh.name)
+        for seg in segments:
+            esc = str(seg.resolve()).replace("'", "'\\''")
+            fh.write(f"file '{esc}'\n")
+    try:
+        inputs: list[str] = [
+            "-f", "concat", "-safe", "0", "-i", str(list_file),
+            "-i", str(mastered_voice_wav),
+        ]
+        # Split mastered voice: one path for final mix, one path as sidechain key to gently duck BGM during speech
+        audio_parts: list[str] = [
+            f"[0:a]aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[clipbed]",
+            f"[1:a]aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
+            f"asplit=2[vo_main][vo_sc]",
+        ]
+        mix_labels: list[str] = ["[clipbed]", "[vo_main]"]
+        fade_out_st = max(0.4, safe_total - 1.5)
+
+        if bgm_path and bgm_path.is_file():
+            inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+            audio_parts.append(
+                f"[2:a]aresample=48000:async=1:first_pts=0,"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
+                f"volume={clamped_bgm_db}dB,"
+                f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_st:.3f}:d=1.5[bgm_raw];"
+                f"[bgm_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1[bgm_ducked]"
+            )
+            mix_labels.append("[bgm_ducked]")
+        else:
+            inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=98:duration={safe_total:.3f}"])
+            audio_parts.append(
+                f"[2:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"volume={clamped_bgm_db}dB,afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_st:.3f}:d=1.5[bgm_raw];"
+                f"[bgm_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1[bgm_ducked]"
+            )
+            mix_labels.append("[bgm_ducked]")
+
+        next_idx = 3
+        for s_i, (start_sec, sfx_file) in enumerate(sfx_events):
+            if not sfx_file.is_file() or start_sec >= safe_total - 0.15:
+                continue
+            max_sfx_len = round(min(2.0, max(0.2, safe_total - start_sec - 0.05)), 3)
+            delay_ms = max(0, int(round(start_sec * 1000)))
+            inputs.extend(["-i", str(sfx_file)])
+            lbl = f"sfx{s_i}"
+            audio_parts.append(
+                f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume=0.20,adelay={delay_ms}|{delay_ms},"
+                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f}[{lbl}]"
+            )
+            mix_labels.append(f"[{lbl}]")
+            next_idx += 1
+
+        audio_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
+            f"alimiter=limit=0.95,atrim=0:{safe_total:.3f}[aout]"
+        )
+
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                *inputs,
+                "-filter_complex", ";".join(audio_parts),
+                "-map", "0:v", "-map", "[aout]",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-r", str(FPS),
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-t", f"{safe_total:.3f}",
+                "-movflags", "+faststart",
+                str(out_mp4),
+            ],
+            check=True,
+            timeout=300,
+        )
+    finally:
+        list_file.unlink(missing_ok=True)
+
+
 def _concat_segments(segments: list[Path], out_mp4: Path) -> None:
     """Concatenate scenes uniformly with loudness normalization and faststart."""
     if not segments:
@@ -2053,6 +2295,8 @@ def run_pipeline(
     history_path: Path = DEFAULT_HISTORY_PATH,
     publish_at_hour_wat: int | None = None,
     publish_delay_minutes: int = 60,
+    voice: str | None = None,
+    speed: float | None = None,
 ) -> dict[str, Any]:
     if video_format == "short":
         return run_visual_short_pipeline(
@@ -2071,14 +2315,18 @@ def run_pipeline(
     out_dir.mkdir(parents=True, exist_ok=True)
     is_short = False
     width, height = 1920, 1080
-    voice = DEFAULT_VOICE
+    chosen_voice, chosen_speed = normalize_voice_and_speed(voice, speed)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     history = _load_history(history_path)
 
     if not topic:
         topic = _pick_unique_topic("long", history, api_key, test_offline)
 
-    log(f"Starting LONG pipeline | topic='{topic}' | size={width}x{height}")
+    bgm_path, bgm_id = _select_short_bgm(topic, bgm_arg, last_bgm_id=history.get("last_bgm_id", ""))
+    log(
+        f"Starting LONG pipeline | topic='{topic}' | size={width}x{height} | "
+        f"voice={chosen_voice} speed={chosen_speed:.2f} | bgm={bgm_path.name if bgm_path else 'ambient'} ({LONGFORM_BGM_DB}dB ducked)"
+    )
 
     if test_offline:
         script = _build_offline_test_script(topic, video_format)
@@ -2087,11 +2335,18 @@ def run_pipeline(
 
     (out_dir / "blueprint.json").write_text(json.dumps(script, indent=2), encoding="utf-8")
     total_scenes = sum(len(ch["scenes"]) for ch in script["chapters"])
-    log(f"Script ready: '{script['video_title']}' ({len(script['chapters'])} chapters, {total_scenes} scenes)")
+    log(f"Script ready: '{script['video_title']}' ({len(script['chapters'])} beats/chapters, {total_scenes} scenes)")
 
     if dry_run:
         log("Dry-run complete — blueprint saved to output/blueprint.json.")
-        return {"status": "dry-run", "title": script["video_title"], "scenes": total_scenes}
+        return {
+            "status": "dry-run",
+            "title": script["video_title"],
+            "chapters": len(script["chapters"]),
+            "scenes": total_scenes,
+            "voice": chosen_voice,
+            "speed": chosen_speed,
+        }
 
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
@@ -2103,47 +2358,65 @@ def run_pipeline(
         sfx_dir = work_dir / "sfx"
         used_urls: set[str] = set(history.get("used_urls", []))
         segments: list[Path] = []
+        beat_audio_and_pauses: list[tuple[Path, int]] = []
+        sfx_events: list[tuple[float, Path]] = []
         chapter_times: list[tuple[float, str]] = []
         elapsed = 0.0
         scene_idx = 0
+        total_beats = len(script["chapters"])
 
-        for ch in script["chapters"]:
+        for ch_idx, ch in enumerate(script["chapters"], start=1):
             chapter_times.append((elapsed, ch["chapter_title"]))
-            for sc in ch["scenes"]:
+            scenes = ch["scenes"]
+            beat_caption_text = " ".join(sc.get("caption_text") or sc["narration"] for sc in scenes).strip()
+            beat_tts_text = " ".join(sc.get("tts_text") or sc["narration"] for sc in scenes).strip()
+            is_reveal = bool(ch.get("is_major_reveal"))
+            pause_ms = clamp_pause_ms(ch.get("pause_after_ms", 0), is_major_reveal=is_reveal)
+            if ch_idx == total_beats:
+                pause_ms = 0
+
+            beat_wav = work_dir / f"beat_{ch_idx:02d}.wav"
+            if test_offline:
+                beat_dur = round(max(2.0, 1.8 * len(scenes)), 2)
+                subprocess.run(
+                    [
+                        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", f"sine=frequency=220:duration={beat_dur}",
+                        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(beat_wav),
+                    ],
+                    check=True,
+                    timeout=30,
+                )
+                engine = f"offline-tone({chosen_voice}@{chosen_speed:.2f})"
+            else:
+                _, beat_dur, engine = synthesize_beat_voiceover(
+                    tts_text=beat_tts_text,
+                    caption_text=beat_caption_text,
+                    out_wav=beat_wav,
+                    voice=chosen_voice,
+                    speed=chosen_speed,
+                    beat_label=f"beat {ch_idx}/{total_beats} '{ch['chapter_title']}'",
+                    log_fn=log,
+                )
+
+            beat_audio_and_pauses.append((beat_wav, pause_ms))
+            log(
+                f"  Beat {ch_idx}/{total_beats} '{ch['chapter_title']}': voice={chosen_voice} speed={chosen_speed:.2f} "
+                f"dur={beat_dur:.2f}s pause_after={pause_ms}ms ({'reveal' if is_reveal else 'normal'}) [{engine}]"
+            )
+
+            # Distribute the beat's seamless spoken duration proportionally across its visual scenes
+            word_weights = [max(1, len((sc.get("caption_text") or sc["narration"]).split())) for sc in scenes]
+            total_w = sum(word_weights) or 1
+            for s_pos, (sc, wt) in enumerate(zip(scenes, word_weights)):
                 scene_idx += 1
-                narration = sc["narration"]
-                vo_mp3 = work_dir / f"vo_{scene_idx:03d}.mp3"
-
-                if test_offline:
-                    dur = 2.4
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                            "-f", "lavfi", "-i", f"sine=frequency=440:duration={dur}",
-                            "-ar", "48000", "-ac", "2", str(vo_mp3),
-                        ],
-                        check=True,
-                    )
-                    words = narration.split()
-                    step = dur / max(1, (len(words) + 3) // 4)
-                    cues = [
-                        (i * step, min(dur, (i + 1) * step), " ".join(words[i * 4 : (i + 1) * 4]))
-                        for i in range((len(words) + 3) // 4)
-                    ]
-                    engine = "offline-tone"
-                else:
-                    cues, dur, engine = asyncio.run(
-                        synthesize_reliable_voiceover(
-                            text=narration,
-                            out_mp3=vo_mp3,
-                            preferred_voice=voice,
-                            rate="+0%",
-                            pitch="+0Hz",
-                            log_fn=log,
-                        )
-                    )
-
-                log(f"  Scene {scene_idx}/{total_scenes}: audio={dur:.2f}s ({engine})")
+                is_last_in_beat = s_pos == len(scenes) - 1
+                sc_dur = beat_dur * (wt / total_w)
+                if is_last_in_beat and pause_ms > 0:
+                    sc_dur += pause_ms / 1000.0
+                sc_dur = max(0.8, round(sc_dur, 3))
+                sc_caption = sc.get("caption_text") or sc["narration"]
+                sc_cues = build_weighted_caption_cues(sc_caption, min(sc_dur, beat_dur * (wt / total_w)), words_per_cue=5)
 
                 media: dict[str, Any] | None = None
                 if not test_offline:
@@ -2160,26 +2433,21 @@ def run_pipeline(
                     media = _generate_fallback_backdrop(media_dir / f"bg_{scene_idx:03d}.png", width, height, scene_idx)
                 else:
                     log(
-                        f"    -> media match: {media['source']}:{media['media_type']} "
+                        f"    -> scene {scene_idx} media: {media['source']}:{media['media_type']} "
                         f"score={media.get('relevance_score', 0):.2f} '{str(media.get('title') or '')[:50]}'"
                     )
 
-                sfx_path: Path | None = None
-                if test_offline:
-                    sfx_info = fetch_best_sfx(sc.get("sfx_music_cue") or "whoosh", sfx_dir)
-                    sfx_path = Path(sfx_info["path"]) if sfx_info.get("path") else None
-                elif sc.get("sfx_music_cue"):
+                if sc.get("sfx_music_cue"):
                     sfx_info = fetch_best_sfx(sc["sfx_music_cue"], sfx_dir, freesound_api_key=freesound_key)
-                    sfx_path = Path(sfx_info["path"]) if sfx_info.get("path") else None
+                    if sfx_info.get("path"):
+                        sfx_events.append((elapsed + 0.08, Path(sfx_info["path"])))
 
                 seg_mp4 = work_dir / f"seg_{scene_idx:03d}.mp4"
-                _render_scene_segment(
+                _render_silent_visual_scene(
                     media=media,
-                    voice_mp3=vo_mp3,
-                    sfx_path=sfx_path,
-                    cues=cues,
+                    cues=sc_cues,
                     on_screen_text=sc.get("on_screen_text", ""),
-                    duration_sec=dur,
+                    duration_sec=sc_dur,
                     out_mp4=seg_mp4,
                     width=width,
                     height=height,
@@ -2188,11 +2456,31 @@ def run_pipeline(
                     work_dir=work_dir,
                 )
                 segments.append(seg_mp4)
-                elapsed += probe_stream_duration(seg_mp4, "") or dur
+                elapsed += probe_stream_duration(seg_mp4, "v:0") or sc_dur
+
+        # Stitch full beats with controlled tight pauses (150-250ms / 300-400ms), then apply STUDIO VOCAL CHAIN
+        raw_vo_wav = work_dir / "voice_stitched_raw.wav"
+        mastered_vo_wav = work_dir / "voice_mastered.wav"
+        _, vo_total_raw = concat_beats_with_pauses(beat_audio_and_pauses, raw_vo_wav)
+        apply_studio_vocal_chain(raw_vo_wav, mastered_vo_wav)
+        vo_mastered_dur = probe_stream_duration(mastered_vo_wav, "a:0") or vo_total_raw
+        log(f"Studio vocal chain applied: raw={vo_total_raw:.2f}s mastered={vo_mastered_dur:.2f}s (voice={chosen_voice}, speed={chosen_speed:.2f})")
 
         final_mp4 = out_dir / "final_video.mp4"
-        log(f"Concatenating {len(segments)} scenes into {final_mp4}...")
-        _concat_segments(segments, final_mp4)
+        total_video_dur = max(elapsed, vo_mastered_dur)
+        log(
+            f"Muxing {len(segments)} scenes ({total_video_dur:.1f}s) with mastered Kokoro voice + "
+            f"BGM={bgm_path.name if bgm_path else 'ambient'} ({LONGFORM_BGM_DB}dB ducked) + {len(sfx_events)} Wikimedia SFX..."
+        )
+        _mux_longform_studio_master(
+            segments=segments,
+            mastered_voice_wav=mastered_vo_wav,
+            bgm_path=bgm_path,
+            sfx_events=sfx_events,
+            total_dur=total_video_dur,
+            out_mp4=final_mp4,
+            bgm_db=LONGFORM_BGM_DB,
+        )
 
         sync_check = verify_audio_matches_video(final_mp4, max_drift_sec=0.5)
         log(f"Audio/video sync check: {sync_check}")
@@ -2206,6 +2494,8 @@ def run_pipeline(
         publish_label = _format_publish_label(publish_at_utc)
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {script['video_title']}\n"
+            f"VOICE: kokoro:{chosen_voice} (speed={chosen_speed:.2f})\n"
+            f"BGM: {bgm_path.name if bgm_path else 'ambient'} ({LONGFORM_BGM_DB}dB ducked)\n"
             f"THUMBNAIL IDEA: {script['thumbnail_idea']['visual']} | WORDS: {script['thumbnail_idea']['words']}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
             f"DESCRIPTION:\n{description}\n",
@@ -2216,6 +2506,7 @@ def run_pipeline(
             history["used_topics"].append(script["chosen_topic"])
             history["used_titles"].append(script["video_title"])
             history["used_urls"] = list(used_urls)
+            history["last_bgm_id"] = bgm_id
             _save_history(history_path, history)
 
         if skip_upload or test_offline:
@@ -2223,6 +2514,7 @@ def run_pipeline(
             return {
                 "status": "rendered",
                 "topic": script["chosen_topic"],
+                "voice": f"kokoro:{chosen_voice}@{chosen_speed:.2f}",
                 "video": str(final_mp4),
                 "planned_publish_at": publish_at_utc,
                 "sync": sync_check,
@@ -2269,6 +2561,8 @@ def main() -> None:
         default=60,
         help="Minutes ahead to schedule publishAt when no target hour is set (0 = private unscheduled)",
     )
+    parser.add_argument("--voice", default="", help="Kokoro voice ID (e.g. am_michael, bm_george, af_heart)")
+    parser.add_argument("--speed", type=float, default=None, help="Kokoro speech speed (1.02 - 1.05 recommended)")
     parser.add_argument("--test-offline", action="store_true")
     args = parser.parse_args()
 
@@ -2285,6 +2579,8 @@ def main() -> None:
         history_path=Path(args.history),
         publish_at_hour_wat=args.publish_at_hour_wat,
         publish_delay_minutes=args.publish_delay_minutes,
+        voice=args.voice.strip() or None,
+        speed=args.speed,
     )
     print(json.dumps(result, indent=2))
 
