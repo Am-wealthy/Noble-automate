@@ -233,27 +233,88 @@ def _voice_lang_for(voice: str) -> str:
     return "en-us"
 
 
+_REAL_SPELLED_ACRONYMS = {
+    "AI", "AM", "ATM", "BBC", "CEO", "CIA", "CNN", "CPU", "DNA", "EU", "FBI",
+    "FM", "GPS", "GPU", "HBO", "HD", "HTML", "HTTP", "ICU", "ID", "IO", "IP",
+    "IRS", "IT", "JSON", "LED", "LCD", "MIT", "MRI", "MVP", "NBA", "NFL", "NHL",
+    "NYC", "PDF", "PHD", "PM", "PR", "RAM", "RGB", "RNA", "RPM", "SMS", "SQL",
+    "SUV", "TV", "UAE", "UFO", "UK", "UN", "UPS", "URL", "US", "USA", "USB",
+    "UV", "VIP", "VR", "WIFI", "WWE",
+}
+
+
+def _de_spell_token(word: str) -> str:
+    """Prevent Kokoro's G2P from spelling ALL-CAPS words or hyphenated stress chunks letter-by-letter."""
+    # Hyphenated phonetic chunks like `lah-lee-BEH-lah`, `ahl-KAHZ-neh`, `VAR-dzee-uh`, `buh-SAWLT`
+    if "-" in word and any(part.isupper() and len(part) >= 2 for part in word.split("-")):
+        parts = [p.lower() for p in word.split("-") if p]
+        return " ".join(parts)
+    # Strip trailing/leading punctuation to inspect core token
+    m = re.match(r"^([^A-Za-z]*)([A-Za-z]+)([^A-Za-z]*)$", word)
+    if not m:
+        return word
+    lead, core, trail = m.groups()
+    if core.isupper() and len(core) >= 2 and core not in _REAL_SPELLED_ACRONYMS:
+        # Normal English ALL-CAPS word (e.g., PETRA, ROCK, TOP, SAWLT) -> Title/lowercase so Kokoro speaks it!
+        return f"{lead}{core.capitalize() if len(core) >= 4 else core.lower()}{trail}"
+    return word
+
+
 def _prepare_text_for_kokoro(tts_text: str) -> str:
-    """Normalize punctuation cues so Kokoro breathes naturally without speaking literal symbols."""
-    t = re.sub(r"\s+", " ", (tts_text or "").strip())
-    # Preserve em-dashes and ellipses as gentle breathing punctuation
-    t = t.replace("--", " — ").replace("…", "...")
-    t = re.sub(r"\s+—\s+", " — ", t)
+    """Normalize punctuation and strip letter-spelling triggers so Kokoro sounds smooth and never spells words."""
+    t = str(tts_text or "").strip()
+    t = t.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    t = t.replace("`", "'").replace("*", " ").replace("_", " ").replace("[", " ").replace("]", " ")
+    t = re.sub(r"#(\d+)\b", r"number \1", t)
+    t = t.replace("—", ", ").replace("–", ", ").replace("--", ", ").replace("…", ". ")
+    t = t.replace("...", ". ")
+    t = re.sub(r"\s+", " ", t).strip()
+    # Prevent letter-by-letter spelling of ALL-CAPS words and hyphenated uppercase syllable tokens
+    t = " ".join(_de_spell_token(tok) for tok in t.split(" "))
+    # Clean duplicate/awkward punctuation before sending to Kokoro
+    t = re.sub(r"\s*,\s*,+", ", ", t)
+    t = re.sub(r",\s*([.?!])", r"\1", t)
+    t = re.sub(r"\s+([,.;:?!])", r"\1", t)
+    t = re.sub(r"([.?!]){2,}", r"\1", t)
     t = re.sub(r"\s+", " ", t).strip()
     return t
 
 
 def trim_silence_ffmpeg(in_audio: Path, out_wav: Path, timeout_sec: int = 45) -> Path:
-    """Trim leading and trailing dead-air silence using the exact requested FFmpeg filter."""
+    """Trim leading and trailing dead-air silence and apply tiny click-free micro fades."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(in_audio),
-        "-af", SILENCE_TRIM_FILTER,
-        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
-        str(out_wav),
-    ]
-    subprocess.run(cmd, check=True, timeout=timeout_sec)
+    raw_trimmed = out_wav.with_name(f".{out_wav.stem}_rawtrim.wav")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(in_audio),
+                "-af", SILENCE_TRIM_FILTER,
+                "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
+                str(raw_trimmed),
+            ],
+            check=True,
+            timeout=timeout_sec,
+        )
+        dur = probe_stream_duration(raw_trimmed, "a:0")
+        if dur >= 0.12:
+            fade_out_st = max(0.02, round(dur - 0.032, 3))
+            af = f"afade=t=in:st=0:d=0.015,afade=t=out:st={fade_out_st:.3f}:d=0.030"
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(raw_trimmed),
+                    "-af", af,
+                    "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
+                    str(out_wav),
+                ],
+                check=True,
+                timeout=timeout_sec,
+            )
+        else:
+            raw_trimmed.replace(out_wav)
+    finally:
+        raw_trimmed.unlink(missing_ok=True)
     return out_wav
 
 

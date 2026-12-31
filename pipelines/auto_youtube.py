@@ -143,9 +143,11 @@ LONGFORM_BGM_DB = -24  # subtle bed strictly inside -22 dB to -26 dB with gentle
 FPS = 30
 XFADE_COMP_SEC = 0.0  # concat pipeline keeps exact scene-locked audio duration
 
-LISTICLE_INTRO_SEC = 2.0   # 0:00 - 0:02 hook title banner ONLY here (never persistent behind items)
-LISTICLE_ITEM_SEC = 5.5    # comfortable pacing for 10-14 spoken words (expands naturally so zero cutoffs)
-LISTICLE_OUTRO_SEC = 2.0   # separate 1.5-2.0s CTA end-card beat (zero collision with last item caption)
+LISTICLE_INTRO_SEC = 2.0        # minimum intro slot; extends smoothly so voice + 2s clean hold fit cleanly
+LISTICLE_ITEM_SEC = 5.5         # comfortable pacing for 10-14 spoken words (no hard cuts)
+LISTICLE_OUTRO_SEC = 2.0        # separate 1.5-2.0s CTA end-card beat (zero collision with last item caption)
+VIEW_HOLD_AFTER_VOICE_SEC = 2.0 # clean text-free visual hold after voiceover finishes reading a card
+SHORT_VOICE_LEAD_PAD_SEC = 0.12 # tiny clean lead-in before voiceover starts on each card
 VALID_SUBJECT_TYPES = ("real_photo", "drone", "macro", "diagram", "map")
 DEFAULT_VISUAL_FORBIDDEN_TERMS = (
     "watercolor",
@@ -878,14 +880,15 @@ def generate_visual_listicle_with_gemini(
 - Keep each item's spoken line to 10–14 words so it fits comfortably with zero hard audio cuts.
 - Open immediately with a 4–7 word hook. No throat-clearing, no bloated intro.
 
-3. SEPARATE `caption_text` FROM `tts_text` (ZERO MISPRONUNCIATIONS)
+3. SEPARATE `caption_text` FROM `tts_text` (NATURAL PRONUNCIATION — NEVER SPELL LETTERS)
 - Always output two separate fields per beat:
-  - `caption_text`: exact, properly spelled names, acronyms, and terms for on-screen subtitles.
-  - `tts_text`: phonetic/spoken respelling for ANY foreign place name, person, species, or tricky technical term (e.g., `Lalibela` -> `lah-lee-BEH-lah`, `Al-Khazneh` -> `ahl-KAHZ-neh`, `Kailash` -> `kye-LAHSH`, `Domitian` -> `doh-MISH-un`, `basalt` -> `buh-SAWLT`).
+  - `caption_text`: exact, properly spelled names, acronyms, and terms for on-screen subtitles. Straight to the point, plain natural English.
+  - `tts_text`: plain natural spoken English matching `caption_text`. NEVER use ALL-CAPS hyphenated syllable blocks like `lah-lee-BEH-lah`, `ahl-KAHZ-neh`, or `buh-SAWLT` — those make TTS spell words out letter-by-letter! Use normal Title/lowercase spelling so every word is spoken smoothly.
+- For `hook`, write the exact crisp short topic/title statement straight to the point (e.g., matching `title` verbatim).
 - Use natural contractions (`it's`, `don't`, `you'll`) and smooth pacing so the narrator sounds human, not like a robotic index card reader.
 
 4. CLEAN VISUAL & OVERLAY RULES (NO GHOSTING OR OVERLAP)
-- The `hook` title banner is ONLY for `0.0s–2.0s`.
+- The `hook` title banner is ONLY for the opening card (fades out cleanly after it's spoken, NEVER behind items #5–#1).
 - Every visual gets ONE clean `visual_query` (strictly containing the real subject name), a `subject_type` (`real_photo`, `drone`, `macro`, `diagram`, or `map`), and `forbidden_terms` (always exclude watercolor sketches, cartoons, costumes, stock metaphors, and unkeyed green screens, plus any homonym traps).
 - Reserve a separate `cta` end-card beat (1.5–2.0s) with `caption_text`, `tts_text`, and `comment_question`.
 
@@ -893,7 +896,7 @@ def generate_visual_listicle_with_gemini(
 Before returning JSON, verify:
 - Does every item strictly match the title's premise?
 - Does every `caption_text` and `tts_text` end with complete punctuation (`.`, `?`, or `!`) and NO dangling word?
-- Are all tricky proper nouns phonetically spelled in `tts_text`?
+- Does `tts_text` contain ZERO ALL-CAPS syllable chunks or weird symbols that could be spelled letter-by-letter?
 - Is total spoken word count between 85 and 125 words (clean 35–48 second runtime)?
 
 Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commentary):
@@ -1245,7 +1248,7 @@ def _build_offline_listicle(topic: str) -> dict[str, Any]:
                     "rank": 5,
                     "label": "Vardzia",
                     "caption_text": "Number five, Vardzia — Georgia's cave monastery hollowed straight out of sheer cliffside rock.",
-                    "tts_text": "Number five, VAR-dzee-uh — Georgia's cave monastery hollowed straight out of sheer cliffside rock.",
+                    "tts_text": "Number five, Vardzia, Georgia's cave monastery hollowed straight out of sheer cliffside rock.",
                     "visual_query": "Vardzia cave monastery Georgia cliff",
                     "subject_type": "real_photo",
                     "forbidden_terms": ["watercolor", "sketch", "cartoon"],
@@ -1254,7 +1257,7 @@ def _build_offline_listicle(topic: str) -> dict[str, Any]:
                     "rank": 4,
                     "label": "Ellora Kailash",
                     "caption_text": "Number four, Kailash Temple at Ellora — carved top-down from one solid basalt cliff.",
-                    "tts_text": "Number four, kye-LAHSH Temple at eh-LOH-rah — carved top-down from one solid buh-SAWLT cliff.",
+                    "tts_text": "Number four, Kailash Temple at Ellora, carved top-down from one solid basalt cliff.",
                     "visual_query": "Kailasa Temple Ellora Caves India",
                     "subject_type": "drone",
                     "forbidden_terms": ["watercolor", "sketch", "cartoon"],
@@ -1263,7 +1266,7 @@ def _build_offline_listicle(topic: str) -> dict[str, Any]:
                     "rank": 3,
                     "label": "Lalibela",
                     "caption_text": "Number three, Lalibela — eleven Ethiopian churches chiseled deep beneath solid volcanic bedrock.",
-                    "tts_text": "Number three, lah-lee-BEH-lah — eleven Ethiopian churches chiseled deep beneath solid volcanic bedrock.",
+                    "tts_text": "Number three, Lalibela, eleven Ethiopian churches chiseled deep beneath solid volcanic bedrock.",
                     "visual_query": "Church of Saint George Lalibela Ethiopia",
                     "subject_type": "drone",
                     "forbidden_terms": ["watercolor", "sketch", "cartoon"],
@@ -1272,7 +1275,7 @@ def _build_offline_listicle(topic: str) -> dict[str, Any]:
                     "rank": 2,
                     "label": "Abu Simbel",
                     "caption_text": "Number two, Abu Simbel — colossal Egyptian temples cut directly into Nubian sandstone cliffs.",
-                    "tts_text": "Number two, ah-boo sim-BEL — colossal Egyptian temples cut directly into Nubian sandstone cliffs.",
+                    "tts_text": "Number two, Abu Simbel, colossal Egyptian temples cut directly into Nubian sandstone cliffs.",
                     "visual_query": "Abu Simbel Great Temple Egypt",
                     "subject_type": "real_photo",
                     "forbidden_terms": ["watercolor", "sketch", "cartoon"],
@@ -1281,7 +1284,7 @@ def _build_offline_listicle(topic: str) -> dict[str, Any]:
                     "rank": 1,
                     "label": "Petra",
                     "caption_text": "Number one, Petra's Al-Khazneh — a glowing rose-red treasury sculpted into desert canyon rock.",
-                    "tts_text": "Number one, PEH-trah's ahl-KAHZ-neh — a glowing rose-red treasury sculpted into desert canyon rock.",
+                    "tts_text": "Number one, Petra's Al Khazneh, a glowing rose-red treasury sculpted into desert canyon rock.",
                     "visual_query": "Petra Al-Khazneh Jordan canyon",
                     "subject_type": "real_photo",
                     "forbidden_terms": ["watercolor", "sketch", "cartoon"],
@@ -1362,14 +1365,16 @@ def _build_safe_zone_drawtext_filters(
     fact: str = "",
     subline: str = "",
     prefix: str = "card",
+    text_hide_at: float | None = None,
 ) -> str:
     """Build exact FFmpeg `drawtext` filters strictly inside YouTube Shorts safe zone (1080x1920):
       - All text strictly within y=450..1200 (never above y=400, never below y=1250).
-      - Top Banner/Header: y=450
       - Rank Number (#5, #4, ...): x=(w-text_w)/2:y=780
       - Main Item Title: x=(w-text_w)/2:y=880
       - Description Text: x=(w-text_w)/2:y=980
       - Every line gets a dark semi-transparent box: box=1:boxcolor=black@0.5:boxborderw=15
+      - When `text_hide_at` is set, ALL text smoothly fades out right after the voiceover finishes
+        so viewers get ~2.0 seconds of unobstructed visual viewing time.
     """
     text_dir.mkdir(parents=True, exist_ok=True)
     font_bold = _escape_ffmpeg_filter_path(Path(_pick_dejavu_font(bold=True)))
@@ -1400,12 +1405,23 @@ def _build_safe_zone_drawtext_filters(
         font_esc = font_bold if bold else font_reg
         st = max(0.0, round(fade_in_start, 3))
         fd = max(0.15, round(fade_in_dur, 3))
-        fade_out_st = max(st + fd + 0.1, round(safe_dur - 0.25, 3))
-        alpha_expr = (
-            f"if(lt(t,{st:.3f}),0,"
-            f"if(lt(t,{st + fd:.3f}),(t-{st:.3f})/{fd:.3f},"
-            f"if(gt(t,{fade_out_st:.3f}),max(0,({safe_dur:.3f}-t)/0.25),1)))"
-        )
+        fade_out_dur = 0.30
+        if text_hide_at is not None:
+            hide_end = min(safe_dur, max(st + fd + fade_out_dur, round(float(text_hide_at), 3)))
+            fade_out_st = max(st + fd + 0.05, round(hide_end - fade_out_dur, 3))
+            alpha_expr = (
+                f"if(lt(t,{st:.3f}),0,"
+                f"if(lt(t,{st + fd:.3f}),(t-{st:.3f})/{fd:.3f},"
+                f"if(lt(t,{fade_out_st:.3f}),1,"
+                f"if(lt(t,{hide_end:.3f}),max(0,({hide_end:.3f}-t)/{fade_out_dur:.3f}),0))))"
+            )
+        else:
+            fade_out_st = max(st + fd + 0.1, round(safe_dur - 0.25, 3))
+            alpha_expr = (
+                f"if(lt(t,{st:.3f}),0,"
+                f"if(lt(t,{st + fd:.3f}),(t-{st:.3f})/{fd:.3f},"
+                f"if(gt(t,{fade_out_st:.3f}),max(0,({safe_dur:.3f}-t)/0.25),1)))"
+            )
         filters.append(
             f"drawtext=fontfile='{font_esc}':textfile='{tf_esc}':expansion=none:"
             f"fontsize={fontsize}:fontcolor={fontcolor}:"
@@ -2515,65 +2531,76 @@ def run_visual_short_pipeline(
         intro_bg = item_media_list[-1]   # strongest #1 visual opens the 0.0-2.0s hook banner
         outro_bg = item_media_list[0]    # #5 visual closes the dedicated CTA end-card beat
 
-        intro_target = 2.0 if test_offline else LISTICLE_INTRO_SEC   # 0.0s - 2.0s hook banner ONLY
-        item_target = 2.0 if test_offline else LISTICLE_ITEM_SEC     # comfortable per-item slot (expands smoothly so zero cutoffs)
-        outro_target = 1.8 if test_offline else LISTICLE_OUTRO_SEC   # dedicated 1.5-2.0s CTA end-card beat
-
-        # Synthesize one full, grammatically complete Kokoro ONNX beat per card (uses tts_text; displays caption_text)
+        # Natural 1.0x Kokoro voiceover per card (NO atempo distortion/glitches!)
+        # After the voiceover reads the exact on-screen text verbatim, the text disappears so viewers get 2.0s clean visual hold!
+        hold_after_vo_sec = 2.0
         vo_dir = work_dir / "voice_beats"
         vo_dir.mkdir(parents=True, exist_ok=True)
 
-        def _synth_short_beat(label: str, tts_txt: str, cap_txt: str, slot_sec: float, slug: str) -> tuple[Path, float, float]:
-            raw_wav = vo_dir / f"{slug}_raw.wav"
-            fit_wav = vo_dir / f"{slug}_fit.wav"
+        def _synth_short_beat(label: str, spoken_txt: str, cap_txt: str, slug: str, hold_sec: float) -> tuple[Path, float, float, float]:
+            wav_path = vo_dir / f"{slug}.wav"
             if test_offline:
-                tone_dur = round(max(0.8, min(slot_sec - 0.35, 1.5)), 2)
+                tone_dur = 1.4
                 subprocess.run(
                     [
                         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
                         "-f", "lavfi", "-i", f"sine=frequency=240:duration={tone_dur}",
-                        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav),
+                        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_path),
                     ],
                     check=True,
                     timeout=30,
                 )
+                vo_dur = probe_stream_duration(wav_path, "a:0") or tone_dur
                 engine = f"offline-tone({chosen_voice}@{chosen_speed:.2f})"
             else:
-                _, _, engine = synthesize_beat_voiceover(
-                    tts_text=tts_txt,
+                _, vo_dur, engine = synthesize_beat_voiceover(
+                    tts_text=spoken_txt,
                     caption_text=cap_txt,
-                    out_wav=raw_wav,
+                    out_wav=wav_path,
                     voice=chosen_voice,
                     speed=chosen_speed,
                     beat_label=label,
                     log_fn=log,
                 )
-            fit_dur, card_dur = _fit_short_beat_to_slot(raw_wav, fit_wav, slot_sec)
-            log(f"  [short-vo] {label}: voice={chosen_voice} speed={chosen_speed:.2f} dur={fit_dur:.2f}s card={card_dur:.2f}s [{engine}]")
-            return fit_wav, fit_dur, card_dur
+            # Text stays up while voiceover reads it, then fades out cleanly leaving `hold_sec` of clean visual
+            text_hide_at = round(SHORT_VOICE_LEAD_PAD_SEC + vo_dur + 0.30, 3)
+            card_dur = round(max(1.8, SHORT_VOICE_LEAD_PAD_SEC + vo_dur + hold_sec), 3)
+            log(
+                f"  [short-vo] {label}: voice={chosen_voice} speed={chosen_speed:.2f} "
+                f"speech={vo_dur:.2f}s text_hide={text_hide_at:.2f}s hold={hold_sec:.1f}s card={card_dur:.2f}s [{engine}]"
+            )
+            return wav_path, vo_dur, text_hide_at, card_dur
 
-        hook_obj = listicle["hook"]
-        intro_vo_wav, _, intro_dur = _synth_short_beat(
-            "hook",
-            hook_obj["tts_text"],
-            hook_obj["caption_text"],
-            intro_target,
-            "00_hook",
+        # Intro voiceover reads the EXACT topic/title shown on screen verbatim (clear & straight to the point!)
+        intro_topic_text = re.sub(r"\s+", " ", listicle["title"].replace("#Shorts", "").replace("#shorts", "")).strip()
+        if intro_topic_text and intro_topic_text[-1] not in ".?!":
+            intro_spoken = f"{intro_topic_text}."
+        else:
+            intro_spoken = intro_topic_text
+        intro_vo_wav, _, intro_hide_at, intro_dur = _synth_short_beat(
+            "topic-intro",
+            intro_spoken,
+            intro_topic_text,
+            "00_topic_intro",
+            hold_sec=hold_after_vo_sec,
         )
-        item_vo_info: list[tuple[Path, float, float]] = []
+
+        # Item cards read the exact clear `caption_text` shown on screen (never ALL-CAPS syllable spelling!)
+        item_vo_info: list[tuple[Path, float, float, float]] = []
         for idx, item in enumerate(items, start=1):
             cap_line = item["caption_text"]
-            tts_line = item["tts_text"]
             item_vo_info.append(
-                _synth_short_beat(f"#{item['rank']} {item['label']}", tts_line, cap_line, item_target, f"{idx:02d}_item")
+                _synth_short_beat(f"#{item['rank']} {item['label']}", cap_line, cap_line, f"{idx:02d}_item", hold_sec=hold_after_vo_sec)
             )
+
         cta_obj = listicle["cta"]
-        outro_vo_wav, _, outro_dur = _synth_short_beat(
+        cta_line = cta_obj["comment_question"] or cta_obj["caption_text"]
+        outro_vo_wav, _, outro_hide_at, outro_dur = _synth_short_beat(
             "cta",
-            cta_obj["tts_text"],
-            cta_obj["caption_text"],
-            outro_target,
+            cta_line,
+            cta_line,
             "99_cta",
+            hold_sec=1.2,
         )
 
         segments: list[Path] = []
@@ -2582,7 +2609,7 @@ def run_visual_short_pipeline(
         beat_events: list[tuple[float, Path]] = []
         cursor = 0.0
 
-        # 1. 0.0s - 2.0s Hook Title Banner (ONLY on intro — NEVER persistent behind items #5-#1)
+        # 1. Opening Topic Banner — voice reads it verbatim, then text fades out for 2.0s clean visual hold!
         intro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
             card_type="intro",
@@ -2592,20 +2619,21 @@ def run_visual_short_pipeline(
             title=listicle["intro_title"],
             total_items=len(items),
             prefix="intro",
+            text_hide_at=intro_hide_at,
         )
         intro_mp4 = work_dir / "card_00_intro.mp4"
         intro_has_audio = _render_listicle_visual_card(intro_bg, intro_dt, "intro", intro_dur, intro_mp4, width, height, 0)
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
-        beat_events.append((cursor + 0.05, intro_vo_wav))
+        beat_events.append((cursor + SHORT_VOICE_LEAD_PAD_SEC, intro_vo_wav))
         segments.append(intro_mp4)
         intro_sfx = fetch_best_sfx("whoosh", sfx_dir, freesound_api_key=freesound_key)
         if intro_sfx.get("path"):
             sfx_events.append((0.05, Path(intro_sfx["path"])))
         cursor += intro_dur
 
-        # 2. Item Cards (#N -> #1) — NO persistent hook banner; displays exact caption_text cleanly
-        for idx, (item, media, (item_vo_wav, _, item_dur)) in enumerate(zip(items, item_media_list, item_vo_info), start=1):
+        # 2. Item Cards (#N -> #1) — NO persistent hook banner; text disappears cleanly after speech for 2.0s view hold!
+        for idx, (item, media, (item_vo_wav, _, item_hide_at, item_dur)) in enumerate(zip(items, item_media_list, item_vo_info), start=1):
             item_dt = _build_safe_zone_drawtext_filters(
                 text_dir,
                 card_type="item",
@@ -2617,13 +2645,14 @@ def run_visual_short_pipeline(
                 total_items=len(items),
                 fact=item["caption_text"],
                 prefix=f"item_{idx:02d}",
+                text_hide_at=item_hide_at,
             )
             card_mp4 = work_dir / f"card_{idx:02d}.mp4"
             has_a = _render_listicle_visual_card(media, item_dt, "item", item_dur, card_mp4, width, height, idx)
             if has_a:
                 audio_windows.append((cursor, cursor + item_dur))
                 log(f"    -> keeping real video audio on #{item['rank']} '{item['label']}'")
-            beat_events.append((cursor + 0.08, item_vo_wav))
+            beat_events.append((cursor + SHORT_VOICE_LEAD_PAD_SEC, item_vo_wav))
             segments.append(card_mp4)
 
             sfx_info = fetch_best_sfx(item.get("sfx_cue") or "whoosh", sfx_dir, freesound_api_key=freesound_key)
@@ -2631,7 +2660,7 @@ def run_visual_short_pipeline(
                 sfx_events.append((cursor + 0.05, Path(sfx_info["path"])))
             cursor += item_dur
 
-        # 3. Dedicated CTA End-Card Beat (1.5-2.0s min — ZERO collision with last item caption, ZERO post-outro SFX)
+        # 3. Dedicated CTA End-Card Beat — ZERO collision with last item caption, ZERO post-outro SFX
         outro_start = cursor
         outro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
@@ -2639,14 +2668,15 @@ def run_visual_short_pipeline(
             width=width,
             height=height,
             duration_sec=outro_dur,
-            subline=cta_obj["comment_question"],
+            subline=cta_line,
             prefix="outro",
+            text_hide_at=outro_hide_at,
         )
         outro_mp4 = work_dir / "card_99_outro.mp4"
         outro_has_audio = _render_listicle_visual_card(outro_bg, outro_dt, "outro", outro_dur, outro_mp4, width, height, 99)
         if outro_has_audio:
             audio_windows.append((cursor, cursor + outro_dur))
-        beat_events.append((cursor + 0.08, outro_vo_wav))
+        beat_events.append((cursor + SHORT_VOICE_LEAD_PAD_SEC, outro_vo_wav))
         segments.append(outro_mp4)
         cursor += outro_dur
 
