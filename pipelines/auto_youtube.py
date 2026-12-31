@@ -1490,6 +1490,207 @@ def _build_aligned_short_voiceover_track(
     return probe_stream_duration(out_mastered_wav, "a:0") or safe_total
 
 
+def _mux_segments_with_premixed_audio(
+    segments: list[Path],
+    bgm_path: Path | None,
+    sfx_events: list[tuple[float, Path]],
+    total_dur: float,
+    out_mp4: Path,
+    *,
+    sfx_cutoff_sec: float | None = None,
+    sfx_vol: float = 0.20,
+    clip_gain: float = 0.22,
+    mastered_voice_wav: Path | None = None,
+    bgm_db: int = LONGFORM_BGM_DB,
+    audio_windows: list[tuple[float, float]] | None = None,
+    fade_in_sec: float = 0.45,
+    fade_out_sec: float = 1.20,
+    fallback_crf: int = 21,
+    mux_timeout_sec: int = 180,
+) -> None:
+    """Fast, deadlock-free final mux:
+    1. Render sidechain-ducked BGM alone (bounded `-t` on looped MP3, NO `asplit` inside `amix`).
+    2. Mix clip audio bed + mastered Kokoro voiceover + ducked BGM + Wikimedia SFX into a clean WAV.
+    3. Concatenate identically-encoded H.264 segments with `-c:v copy` (10-30x faster than re-encoding).
+    """
+    if not segments:
+        raise ValueError("No segments to concatenate.")
+    safe_total = max(1.0, round(total_dur, 3))
+    sfx_cutoff = round(sfx_cutoff_sec, 3) if sfx_cutoff_sec is not None else round(safe_total - 0.15, 3)
+    has_voice = bool(mastered_voice_wav and mastered_voice_wav.is_file() and mastered_voice_wav.stat().st_size > 1000)
+    clamped_bgm_db = max(-26, min(-22, int(bgm_db)))
+    fade_out_st = max(0.3, safe_total - fade_out_sec)
+    bgm_read_cap = round(safe_total + 1.0, 3)
+
+    with tempfile.TemporaryDirectory(prefix="yt_mux_") as mux_tmp:
+        mdir = Path(mux_tmp)
+        list_file = mdir / "segments.txt"
+        with list_file.open("w", encoding="utf-8") as fh:
+            for seg in segments:
+                esc = str(seg.resolve()).replace("'", "'\\''")
+                fh.write(f"file '{esc}'\n")
+
+        # Step 1: Extract concatenated clip audio bed cleanly to WAV (never stalls on video frames)
+        clipbed_wav = mdir / "clipbed.wav"
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(list_file),
+                "-vn",
+                "-af", (
+                    f"aresample=48000:async=1:first_pts=0,"
+                    f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                    f"volume={clip_gain if has_voice else 1.0},apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS"
+                ),
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                str(clipbed_wav),
+            ],
+            check=True,
+            timeout=90,
+        )
+
+        # Step 2: Render BGM track alone (with bounded -t and optional standalone sidechaincompress)
+        bgm_ready_wav = mdir / "bgm_ready.wav"
+        bgm_inputs: list[str]
+        if bgm_path and bgm_path.is_file():
+            bgm_inputs = ["-stream_loop", "-1", "-t", f"{bgm_read_cap:.3f}", "-i", str(bgm_path)]
+            bgm_level_filter = f"volume={clamped_bgm_db}dB" if has_voice else (
+                f"volume='if({'+'.join(f'between(t,{s:.3f},{e:.3f})' for s, e in audio_windows)},0.32,0.82)':eval=frame"
+                if audio_windows else "volume=0.82"
+            )
+        else:
+            bgm_inputs = ["-f", "lavfi", "-t", f"{safe_total:.3f}", "-i", f"sine=frequency=98:duration={safe_total:.3f}"]
+            bgm_level_filter = f"volume={clamped_bgm_db}dB" if has_voice else "volume=0.06"
+
+        if has_voice:
+            # Separate voice input for sidechain key — avoids FFmpeg asplit+sidechaincompress+amix deadlock!
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    *bgm_inputs,
+                    "-i", str(mastered_voice_wav),
+                    "-filter_complex", (
+                        f"[0:a]aresample=48000:async=1:first_pts=0,"
+                        f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
+                        f"{bgm_level_filter},afade=t=in:st=0:d={fade_in_sec:.2f},afade=t=out:st={fade_out_st:.3f}:d={fade_out_sec:.2f}[bgm_raw];"
+                        f"[1:a]aresample=48000:async=1:first_pts=0,"
+                        f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[vo_key];"
+                        f"[bgm_raw][vo_key]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1,"
+                        f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[bgm_out]"
+                    ),
+                    "-map", "[bgm_out]",
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(bgm_ready_wav),
+                ],
+                check=True,
+                timeout=90,
+            )
+        else:
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    *bgm_inputs,
+                    "-af", (
+                        f"aresample=48000:async=1:first_pts=0,"
+                        f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
+                        f"{bgm_level_filter},afade=t=in:st=0:d={fade_in_sec:.2f},afade=t=out:st={fade_out_st:.3f}:d={fade_out_sec:.2f}"
+                    ),
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(bgm_ready_wav),
+                ],
+                check=True,
+                timeout=90,
+            )
+
+        # Step 3: Mix clip bed + ducked BGM + mastered voiceover + SFX cleanly to a single WAV
+        mix_inputs: list[str] = ["-i", str(clipbed_wav), "-i", str(bgm_ready_wav)]
+        mix_parts: list[str] = [
+            f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bed]",
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bgm]",
+        ]
+        mix_labels: list[str] = ["[bed]", "[bgm]"]
+        next_idx = 2
+        if has_voice:
+            mix_inputs.extend(["-i", str(mastered_voice_wav)])
+            mix_parts.append(
+                f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[vo]"
+            )
+            mix_labels.append("[vo]")
+            next_idx += 1
+
+        for s_i, (start_sec, sfx_file) in enumerate(sfx_events):
+            if not sfx_file.is_file() or start_sec >= sfx_cutoff - 0.15:
+                continue
+            max_sfx_len = round(min(2.0, max(0.2, sfx_cutoff - start_sec - 0.05)), 3)
+            delay_ms = max(0, int(round(start_sec * 1000)))
+            mix_inputs.extend(["-i", str(sfx_file)])
+            lbl = f"sfx{s_i}"
+            mix_parts.append(
+                f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume={sfx_vol:.2f},adelay={delay_ms}|{delay_ms},"
+                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f}[{lbl}]"
+            )
+            mix_labels.append(f"[{lbl}]")
+            next_idx += 1
+
+        final_norm = "alimiter=limit=0.95" if has_voice else "loudnorm=I=-16:TP=-1.5:LRA=11"
+        mix_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
+            f"{final_norm},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[aout]"
+        )
+        final_audio_wav = mdir / "final_mix.wav"
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                *mix_inputs,
+                "-filter_complex", ";".join(mix_parts),
+                "-map", "[aout]",
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                str(final_audio_wav),
+            ],
+            check=True,
+            timeout=90,
+        )
+
+        # Step 4: Stream-copy identically encoded video segments + encode final audio track (fast!)
+        copy_cmd = [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(list_file),
+            "-i", str(final_audio_wav),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-t", f"{safe_total:.3f}",
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        try:
+            subprocess.run(copy_cmd, check=True, timeout=min(90, mux_timeout_sec))
+        except Exception as copy_exc:
+            log(f"  [mux] stream copy fallback to superfast re-encode ({str(copy_exc)[:80]})")
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "concat", "-safe", "0", "-i", str(list_file),
+                    "-i", str(final_audio_wav),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "libx264", "-preset", "superfast", "-crf", str(fallback_crf), "-pix_fmt", "yuv420p", "-r", str(FPS),
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    "-t", f"{safe_total:.3f}",
+                    "-movflags", "+faststart",
+                    str(out_mp4),
+                ],
+                check=True,
+                timeout=mux_timeout_sec,
+            )
+
+
 def _mux_visual_short_with_bgm_and_sfx(
     segments: list[Path],
     bgm_path: Path | None,
@@ -1502,120 +1703,24 @@ def _mux_visual_short_with_bgm_and_sfx(
     bgm_db: int = LONGFORM_BGM_DB,
 ) -> None:
     """Concatenate Short cards with studio-mastered Kokoro voiceover, -24 dB sidechain-ducked BGM, real clip audio, and zero post-outro SFX."""
-    safe_total = max(1.0, round(total_dur, 3))
-    sfx_cutoff = round(outro_start_sec, 3) if outro_start_sec is not None else round(safe_total - 0.15, 3)
     has_voice = bool(mastered_voice_wav and mastered_voice_wav.is_file() and mastered_voice_wav.stat().st_size > 1000)
-    clamped_bgm_db = max(-26, min(-22, int(bgm_db)))
-
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-        list_file = Path(fh.name)
-        for seg in segments:
-            esc = str(seg.resolve()).replace("'", "'\\''")
-            fh.write(f"file '{esc}'\n")
-    try:
-        inputs: list[str] = ["-f", "concat", "-safe", "0", "-i", str(list_file)]
-        clip_gain = "0.22" if has_voice else "1.0"
-        audio_parts: list[str] = [
-            f"[0:a]aresample=48000:async=1:first_pts=0,"
-            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-            f"volume={clip_gain},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[clipaudio]"
-        ]
-        mix_labels: list[str] = ["[clipaudio]"]
-        fade_out_st = max(0.3, safe_total - 1.2)
-        next_idx = 1
-
-        if has_voice:
-            inputs.extend(["-i", str(mastered_voice_wav)])
-            vo_idx = next_idx
-            next_idx += 1
-            audio_parts.append(
-                f"[{vo_idx}:a]aresample=48000:async=1:first_pts=0,"
-                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-                f"asplit=2[vo_main][vo_sc]"
-            )
-            mix_labels.append("[vo_main]")
-
-            bgm_idx = next_idx
-            next_idx += 1
-            if bgm_path and bgm_path.is_file():
-                inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
-            else:
-                inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=98:duration={safe_total:.3f}"])
-            audio_parts.append(
-                f"[{bgm_idx}:a]aresample=48000:async=1:first_pts=0,"
-                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-                f"volume={clamped_bgm_db}dB,"
-                f"afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d=1.20[bgm_raw];"
-                f"[bgm_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1[bgm]"
-            )
-            mix_labels.append("[bgm]")
-        else:
-            if audio_windows:
-                cond = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in audio_windows)
-                bgm_vol_filter = f"volume='if({cond},0.32,0.82)':eval=frame"
-            else:
-                bgm_vol_filter = "volume=0.82"
-            bgm_idx = next_idx
-            next_idx += 1
-            if bgm_path and bgm_path.is_file():
-                inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
-                audio_parts.append(
-                    f"[{bgm_idx}:a]aresample=48000:async=1:first_pts=0,"
-                    f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-                    f"{bgm_vol_filter},afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d=1.20[bgm]"
-                )
-            else:
-                inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=110:duration={safe_total:.3f}"])
-                audio_parts.append(
-                    f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"volume=0.06,afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.3f}:d=1.0[bgm]"
-                )
-            mix_labels.append("[bgm]")
-
-        sfx_vol = "0.20" if has_voice else "0.28"
-        for s_i, (start_sec, sfx_file) in enumerate(sfx_events):
-            # NEVER allow extra sound effects at or after the outro start (0:27+)
-            if not sfx_file.is_file() or start_sec >= sfx_cutoff - 0.15:
-                continue
-            max_sfx_len = round(min(1.6, max(0.2, sfx_cutoff - start_sec - 0.05)), 3)
-            delay_ms = max(0, int(round(start_sec * 1000)))
-            inputs.extend(["-i", str(sfx_file)])
-            lbl = f"sfx{s_i}"
-            audio_parts.append(
-                f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
-                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume={sfx_vol},adelay={delay_ms}|{delay_ms},"
-                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f}[{lbl}]"
-            )
-            mix_labels.append(f"[{lbl}]")
-            next_idx += 1
-
-        final_norm = "alimiter=limit=0.95" if has_voice else "loudnorm=I=-16:TP=-1.5:LRA=11"
-        audio_parts.append(
-            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
-            f"{final_norm},atrim=0:{safe_total:.3f}[aout]"
-        )
-
-        subprocess.run(
-            [
-                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                *inputs,
-                "-filter_complex", ";".join(audio_parts),
-                "-map", "0:v", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS),
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-t", f"{safe_total:.3f}",
-                "-movflags", "+faststart",
-                str(out_mp4),
-            ],
-            check=True,
-            timeout=120,
-        )
-    finally:
-        list_file.unlink(missing_ok=True)
+    _mux_segments_with_premixed_audio(
+        segments=segments,
+        bgm_path=bgm_path,
+        sfx_events=sfx_events,
+        total_dur=total_dur,
+        out_mp4=out_mp4,
+        sfx_cutoff_sec=outro_start_sec,
+        sfx_vol=0.20 if has_voice else 0.28,
+        clip_gain=0.22 if has_voice else 1.0,
+        mastered_voice_wav=mastered_voice_wav,
+        bgm_db=bgm_db,
+        audio_windows=audio_windows,
+        fade_in_sec=0.45,
+        fade_out_sec=1.20,
+        fallback_crf=20,
+        mux_timeout_sec=180,
+    )
 
 
 def _generate_fallback_backdrop(out_png: Path, width: int, height: int, scene_index: int) -> dict[str, Any]:
@@ -1882,93 +1987,22 @@ def _mux_longform_studio_master(
     bgm_db: int = LONGFORM_BGM_DB,
 ) -> None:
     """Mux visual track + studio-mastered continuous Kokoro voiceover + -24 dB ducked BGM + Wikimedia SFX."""
-    if not segments:
-        raise ValueError("No segments to concatenate.")
-    safe_total = max(1.0, round(total_dur, 3))
-    clamped_bgm_db = max(-26, min(-22, int(bgm_db)))
-
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-        list_file = Path(fh.name)
-        for seg in segments:
-            esc = str(seg.resolve()).replace("'", "'\\''")
-            fh.write(f"file '{esc}'\n")
-    try:
-        inputs: list[str] = [
-            "-f", "concat", "-safe", "0", "-i", str(list_file),
-            "-i", str(mastered_voice_wav),
-        ]
-        # Split mastered voice: one path for final mix, one path as sidechain key to gently duck BGM during speech
-        audio_parts: list[str] = [
-            f"[0:a]aresample=48000:async=1:first_pts=0,"
-            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-            f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS[clipbed]",
-            f"[1:a]aresample=48000:async=1:first_pts=0,"
-            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-            f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-            f"asplit=2[vo_main][vo_sc]",
-        ]
-        mix_labels: list[str] = ["[clipbed]", "[vo_main]"]
-        fade_out_st = max(0.4, safe_total - 1.5)
-
-        if bgm_path and bgm_path.is_file():
-            inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
-            audio_parts.append(
-                f"[2:a]aresample=48000:async=1:first_pts=0,"
-                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{safe_total:.3f},asetpts=PTS-STARTPTS,"
-                f"volume={clamped_bgm_db}dB,"
-                f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_st:.3f}:d=1.5[bgm_raw];"
-                f"[bgm_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1[bgm_ducked]"
-            )
-            mix_labels.append("[bgm_ducked]")
-        else:
-            inputs.extend(["-f", "lavfi", "-i", f"sine=frequency=98:duration={safe_total:.3f}"])
-            audio_parts.append(
-                f"[2:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"volume={clamped_bgm_db}dB,afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_st:.3f}:d=1.5[bgm_raw];"
-                f"[bgm_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=320:makeup=1[bgm_ducked]"
-            )
-            mix_labels.append("[bgm_ducked]")
-
-        next_idx = 3
-        for s_i, (start_sec, sfx_file) in enumerate(sfx_events):
-            if not sfx_file.is_file() or start_sec >= safe_total - 0.15:
-                continue
-            max_sfx_len = round(min(2.0, max(0.2, safe_total - start_sec - 0.05)), 3)
-            delay_ms = max(0, int(round(start_sec * 1000)))
-            inputs.extend(["-i", str(sfx_file)])
-            lbl = f"sfx{s_i}"
-            audio_parts.append(
-                f"[{next_idx}:a]aresample=48000:async=1:first_pts=0,"
-                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{max_sfx_len:.3f},asetpts=PTS-STARTPTS,volume=0.20,adelay={delay_ms}|{delay_ms},"
-                f"apad=whole_dur={safe_total:.3f},atrim=0:{safe_total:.3f}[{lbl}]"
-            )
-            mix_labels.append(f"[{lbl}]")
-            next_idx += 1
-
-        audio_parts.append(
-            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
-            f"alimiter=limit=0.95,atrim=0:{safe_total:.3f}[aout]"
-        )
-
-        subprocess.run(
-            [
-                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                *inputs,
-                "-filter_complex", ";".join(audio_parts),
-                "-map", "0:v", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-r", str(FPS),
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-t", f"{safe_total:.3f}",
-                "-movflags", "+faststart",
-                str(out_mp4),
-            ],
-            check=True,
-            timeout=300,
-        )
-    finally:
-        list_file.unlink(missing_ok=True)
+    _mux_segments_with_premixed_audio(
+        segments=segments,
+        bgm_path=bgm_path,
+        sfx_events=sfx_events,
+        total_dur=total_dur,
+        out_mp4=out_mp4,
+        sfx_cutoff_sec=None,
+        sfx_vol=0.20,
+        clip_gain=1.0,
+        mastered_voice_wav=mastered_voice_wav,
+        bgm_db=bgm_db,
+        fade_in_sec=0.60,
+        fade_out_sec=1.50,
+        fallback_crf=22,
+        mux_timeout_sec=300,
+    )
 
 
 def _concat_segments(segments: list[Path], out_mp4: Path) -> None:
