@@ -29,11 +29,13 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -246,9 +248,129 @@ def _gemini_models() -> tuple[str, ...]:
     env_model = os.getenv("GEMINI_MODEL", "").strip()
     return tuple(
         dict.fromkeys(
-            [m for m in (env_model, "gemini-3.8-flash", "gemini-helium", "gemini-3.5-flash-lite") if m]
+            [m for m in (env_model, "gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen") if m]
         )
     )
+
+
+def _is_missing_model_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    return any(
+        tok in s
+        for tok in ("404", "not_found", "no longer available", "not found", "unsupported model", "is not supported")
+    )
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    s = str(exc).lower()
+    return any(
+        tok in s
+        for tok in (
+            "503",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "500",
+            "internal",
+            "502",
+            "504",
+            "deadline_exceeded",
+            "temporarily",
+            "try again later",
+            "connection reset",
+            "remotedisconnected",
+            "timed out",
+        )
+    )
+
+
+def _generate_json_with_resilience(
+    client: Any,
+    prompt: str,
+    *,
+    label: str,
+    timeout_sec: float = 35.0,
+    max_rounds: int = 3,
+    wall_budget_sec: float = 150.0,
+    preferred_model: str | None = None,
+    validate_fn: Any = None,
+) -> tuple[Any, str]:
+    """Call Gemini JSON generation across healthy models with bounded exponential backoff on 503/429 spikes."""
+    from google.genai import types
+
+    models = list(
+        dict.fromkeys([m for m in (preferred_model, *_gemini_models()) if m])
+    )
+    dead_models: set[str] = set()
+    errors: list[str] = []
+    started = time.monotonic()
+    cfg = types.GenerateContentConfig(response_mime_type="application/json")
+
+    for round_idx in range(1, max_rounds + 1):
+        live_models = [m for m in models if m not in dead_models]
+        if not live_models:
+            break
+        round_had_transient = False
+
+        for model_idx, model_name in enumerate(live_models):
+            remaining = wall_budget_sec - (time.monotonic() - started)
+            if remaining <= 3.0:
+                errors.append(f"wall budget exhausted ({wall_budget_sec:.0f}s)")
+                raise RuntimeError(f"{label} generation failed: {'; '.join(errors[-3:])}")
+            call_timeout = min(timeout_sec, max(5.0, remaining))
+
+            # Retry once immediately on malformed JSON/validation error, NOT on 503/timeout (rotate immediately).
+            for parse_try in range(1, 3):
+                try:
+                    resp = _generate_content_with_timeout(
+                        client,
+                        model_name,
+                        prompt,
+                        cfg,
+                        timeout_sec=call_timeout,
+                        label=f"{label}:r{round_idx}" if parse_try == 1 else f"{label}:r{round_idx}-fix",
+                    )
+                    data = _parse_json_object(resp.text or "")
+                    result = validate_fn(data) if validate_fn is not None else data
+                    return result, model_name
+                except Exception as exc:
+                    err_s = str(exc).replace("\n", " ").strip()
+                    short_err = f"{model_name} (r{round_idx}): {err_s[:160]}"
+                    errors.append(short_err)
+                    log(f"  [{label}] retry after error: {short_err}")
+
+                    if _is_missing_model_error(exc):
+                        dead_models.add(model_name)
+                        break
+
+                    if _is_transient_gemini_error(exc):
+                        round_had_transient = True
+                        # Brief jitter before trying the next model so we rotate off overloaded endpoints quickly.
+                        if model_idx < len(live_models) - 1:
+                            sleep_s = round(0.8 + random.uniform(0.2, 0.9), 2)
+                            time.sleep(min(sleep_s, max(0.0, wall_budget_sec - (time.monotonic() - started) - 2.0)))
+                        break
+
+                    # Validation / JSON parse error: retry once on same model, then rotate.
+                    if parse_try == 2:
+                        break
+
+        if round_idx < max_rounds and round_had_transient:
+            remaining = wall_budget_sec - (time.monotonic() - started)
+            backoff_s = min(12.0, (2.0 * (2 ** (round_idx - 1))) + random.uniform(0.4, 1.4))
+            if remaining > backoff_s + 5.0:
+                log(f"  [{label}] all models busy (503/429/timeout); waiting {backoff_s:.1f}s before round {round_idx + 1}/{max_rounds}...")
+                time.sleep(backoff_s)
+            else:
+                break
+
+    summary = errors[-1] if errors else "no available Gemini models"
+    raise RuntimeError(f"{label} generation failed after {max_rounds} rounds: {summary}")
 
 
 def _make_genai_client(api_key: str, timeout_ms: int = 30000) -> Any:
@@ -350,7 +472,8 @@ def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str,
                 except Exception as exc:
                     err_s = str(exc)
                     log(f"  [topic] {model_name} failed ({err_s[:100]})")
-                    if isinstance(exc, TimeoutError) or "404" in err_s or "NOT_FOUND" in err_s or "no longer available" in err_s:
+                    if _is_missing_model_error(exc) or _is_transient_gemini_error(exc):
+                        time.sleep(0.5)
                         continue
                     break
         except Exception as exc:
@@ -447,33 +570,26 @@ Return ONLY valid JSON (no markdown fences, no commentary):
   ]
 }}"""
 
-    last_err = ""
-    for model_name in _gemini_models():
-        for attempt in range(1, 3):
-            try:
-                resp = _generate_content_with_timeout(
-                    client,
-                    model_name,
-                    prompt,
-                    types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                    ),
-                    timeout_sec=40.0,
-                    label=f"script#{attempt}",
-                )
-                data = _parse_json_object(resp.text or "")
-                chapters = data.get("chapters") or []
-                if not chapters or not any(ch.get("scenes") for ch in chapters):
-                    raise ValueError("Gemini returned zero scenes.")
-                return _normalize_script(data, topic, video_format)
-            except Exception as exc:
-                err_str = str(exc)
-                last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
-                log(f"  [script] retry after error: {last_err}")
-                if isinstance(exc, TimeoutError) or "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
-                    break
+    def _validate_script(data: dict[str, Any]) -> dict[str, Any]:
+        chapters = data.get("chapters") or []
+        if not chapters or not any(ch.get("scenes") for ch in chapters):
+            raise ValueError("Gemini returned zero scenes.")
+        return _normalize_script(data, topic, video_format)
 
-    raise RuntimeError(f"Script generation failed: {last_err}")
+    try:
+        script, used_model = _generate_json_with_resilience(
+            client,
+            prompt,
+            label="script",
+            timeout_sec=40.0,
+            max_rounds=3,
+            wall_budget_sec=150.0,
+            validate_fn=_validate_script,
+        )
+        log(f"  [script] generated with {used_model}")
+        return script
+    except Exception as exc:
+        raise RuntimeError(f"Script generation failed: {exc}") from exc
 
 
 def _normalize_script(data: dict[str, Any], topic: str, video_format: str) -> dict[str, Any]:
@@ -717,31 +833,20 @@ Return ONLY valid JSON (no markdown fences, no commentary):
   ]
 }}"""
 
-    last_err = ""
-    for model_name in _gemini_models():
-        for attempt in range(1, 3):
-            try:
-                resp = _generate_content_with_timeout(
-                    client,
-                    model_name,
-                    prompt,
-                    types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                    ),
-                    timeout_sec=35.0,
-                    label=f"listicle#{attempt}",
-                )
-                data = _parse_json_object(resp.text or "")
-                normalized = _normalize_listicle(data, topic)
-                return _verify_listicle_with_gemini(normalized, topic, client, model_name)
-            except Exception as exc:
-                err_str = str(exc)
-                last_err = f"{model_name} attempt {attempt}: {err_str[:180]}"
-                log(f"  [listicle] retry after error: {last_err}")
-                if isinstance(exc, TimeoutError) or "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
-                    break
-
-    raise RuntimeError(f"Listicle generation failed: {last_err}")
+    try:
+        normalized, used_model = _generate_json_with_resilience(
+            client,
+            prompt,
+            label="listicle",
+            timeout_sec=35.0,
+            max_rounds=3,
+            wall_budget_sec=150.0,
+            validate_fn=lambda data: _normalize_listicle(data, topic),
+        )
+        log(f"  [listicle] generated with {used_model}")
+        return _verify_listicle_with_gemini(normalized, topic, client, used_model)
+    except Exception as exc:
+        raise RuntimeError(f"Listicle generation failed: {exc}") from exc
 
 
 def _verify_listicle_with_gemini(
@@ -775,15 +880,15 @@ Check every single item:
 
 Return ONLY JSON: {{"ok": true, "items": [...]}} using the exact same item schema (include `must_match_terms`, `forbidden_terms`, `visual_cue`, `on_screen_text`, `sfx_cue`, `search_queries`). If everything is already accurate, return {{"ok": true, "items": []}}."""
     try:
-        resp = _generate_content_with_timeout(
+        verdict, _ = _generate_json_with_resilience(
             client,
-            model_name,
             audit_prompt,
-            types.GenerateContentConfig(response_mime_type="application/json"),
-            timeout_sec=25.0,
             label="audit",
+            timeout_sec=25.0,
+            max_rounds=2,
+            wall_budget_sec=55.0,
+            preferred_model=model_name,
         )
-        verdict = _parse_json_object(resp.text or "")
         revised = verdict.get("items") or []
         if isinstance(revised, list) and len(revised) >= 3:
             merged = {**listicle, "items": revised}
