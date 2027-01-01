@@ -49,8 +49,10 @@ PIXABAY_IMAGE_URL = "https://pixabay.com/api/"
 PEXELS_VIDEO_URL = "https://api.pexels.com/videos/search"
 PEXELS_IMAGE_URL = "https://api.pexels.com/v1/search"
 FREESOUND_SEARCH_URL = "https://freesound.org/apiv2/search/text/"
+UNSPLASH_SEARCH_URL = "https://api.unsplash.com/search/photos"
+COVERR_VIDEO_URL = "https://api.coverr.co/videos"
 
-USER_AGENT = "DocuStreamStudio/1.1 (https://github.com/docustream-studio; open-media-fetcher)"
+USER_AGENT = "DocuStreamStudio/1.2 (https://github.com/docustream-studio; open-media-fetcher)"
 REQUEST_TIMEOUT_SEC = 8
 MAX_VIDEO_BYTES = 35 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -67,6 +69,12 @@ ALLOWED_HOST_SUFFIXES = (
     "api.pexels.com",
     "videos.pexels.com",
     "images.pexels.com",
+    "unsplash.com",
+    "api.unsplash.com",
+    "images.unsplash.com",
+    "coverr.co",
+    "api.coverr.co",
+    "storage.coverr.co",
     "freesound.org",
     "cdn.freesound.org",
 )
@@ -219,14 +227,19 @@ def _is_rejected_visual(item: dict[str, Any], subject_text: str) -> bool:
     if re.search(r"\blocator\b", title) and not re.search(r"\blocator\b", subj_norm):
         return True
 
+    allow_currency = bool(re.search(r"\b(currency|currencies|banknote|banknotes|money|coin|coins|dollar|franc|yen|euro|peso|rupee|pound)\b", subj_norm))
     combined = f"{title} {meta}"
     for bad_clean, pattern in _REJECT_VISUAL_PATTERNS:
+        if allow_currency and bad_clean in ("banknote", "coin"):
+            continue
         if pattern.search(combined) and not re.search(rf"\b{re.escape(bad_clean)}\b", subj_norm):
             return True
 
     # On Wikimedia/NASA, standalone "map" or "flag" in the filename title is almost never scenic footage
     if re.search(r"\b(map|flag|logo|emblem|chart|diagram|vector|stamp|coin|badge|coat)\b", title):
-        if not re.search(r"\b(map|flag|logo|emblem|chart|diagram|stamp|coin|badge|coat)\b", subj_norm):
+        if allow_currency and re.search(r"\bcoin\b", title) and not re.search(r"\b(map|flag|logo|emblem|chart|diagram|vector|stamp|badge|coat)\b", title):
+            pass
+        elif not re.search(r"\b(map|flag|logo|emblem|chart|diagram|stamp|coin|badge|coat)\b", subj_norm):
             return True
 
     # Avoid giant talking-head NASA briefings/interviews on non-space topics
@@ -936,41 +949,239 @@ def search_pexels_media(
     return results
 
 
+def search_unsplash_images(
+    query: str,
+    access_key: str,
+    limit: int = 8,
+    prefer_vertical: bool = True,
+) -> list[dict[str, Any]]:
+    """Fetch curated high-resolution editorial photography from Unsplash API."""
+    if not access_key:
+        return []
+    params: dict[str, Any] = {
+        "query": _clean_query(query),
+        "per_page": max(3, min(15, int(limit))),
+        "content_filter": "high",
+    }
+    if prefer_vertical:
+        params["order_by"] = "relevant"
+    try:
+        data = _http_get_json(
+            UNSPLASH_SEARCH_URL,
+            params=params,
+            headers={
+                "Authorization": f"Client-ID {access_key}",
+                "Accept-Version": "v1",
+            },
+        )
+    except Exception:
+        return []
+    results: list[dict[str, Any]] = []
+    for ph in (data.get("results") or []):
+        urls = ph.get("urls") or {}
+        img_url = _normalize_open_media_url(urls.get("regular") or urls.get("full") or "")
+        if not img_url:
+            continue
+        fallback_url = _normalize_open_media_url(urls.get("full") or urls.get("small") or "")
+        width = int(ph.get("width") or 0)
+        height = int(ph.get("height") or 0)
+        if width and height and max(width, height) < 800:
+            continue
+        alt = str(ph.get("alt_description") or "").strip()
+        desc = str(ph.get("description") or "").strip()
+        tags = " ".join(str(t.get("title") or "") for t in (ph.get("tags") or []) if isinstance(t, dict))
+        title = alt or desc or query
+        likes = int(ph.get("likes") or 0)
+        results.append(
+            {
+                "source": "unsplash",
+                "media_type": "image",
+                "title": title[:120],
+                "description": desc[:260],
+                "url": img_url,
+                "fallback_url": fallback_url if fallback_url != img_url else "",
+                "page_url": str((ph.get("links") or {}).get("html") or ""),
+                "thumbnail": _normalize_open_media_url(urls.get("small") or ""),
+                "width": width,
+                "height": height,
+                "likes": likes,
+                "views": likes * 25,
+                "is_vertical": bool(height > width) if (width and height) else False,
+                "raw_meta_text": f"{title} {desc} {tags}",
+            }
+        )
+    return results
+
+
+def search_coverr_videos(
+    query: str,
+    api_key: str,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Fetch curated cinematic HD stock videos from Coverr API."""
+    if not api_key:
+        return []
+    try:
+        data = _http_get_json(
+            COVERR_VIDEO_URL,
+            params={
+                "query": _clean_query(query),
+                "urls": "true",
+                "page_size": max(3, min(15, int(limit))),
+            },
+            headers={
+                "Authorization": f"Bearer {api_key}",
+            },
+        )
+    except Exception:
+        return []
+    hits = data.get("hits") or data.get("data") or []
+    results: list[dict[str, Any]] = []
+    for vid in hits:
+        urls = vid.get("urls") or {}
+        mp4_url = _normalize_open_media_url(urls.get("mp4") or urls.get("mp4_download") or "")
+        if not mp4_url:
+            continue
+        fallback_url = _normalize_open_media_url(urls.get("mp4_download") or urls.get("mp4_preview") or "")
+        title = str(vid.get("title") or query).strip()
+        desc = str(vid.get("description") or "").strip()
+        raw_tags = vid.get("tags") or []
+        tags = " ".join(str(t) for t in raw_tags if t) if isinstance(raw_tags, list) else str(raw_tags)
+        width = int(vid.get("max_width") or vid.get("width") or 0)
+        height = int(vid.get("max_height") or vid.get("height") or 0)
+        views = int(vid.get("views") or 0)
+        downloads = int(vid.get("downloads") or 0)
+        results.append(
+            {
+                "source": "coverr",
+                "media_type": "video",
+                "title": title[:120],
+                "description": desc[:260],
+                "url": mp4_url,
+                "fallback_url": fallback_url if fallback_url != mp4_url else "",
+                "page_url": "",
+                "thumbnail": _normalize_open_media_url(vid.get("thumbnail") or vid.get("poster") or ""),
+                "width": width,
+                "height": height,
+                "duration": float(vid.get("duration") or 0.0),
+                "views": views,
+                "downloads": downloads,
+                "likes": downloads * 3,
+                "is_vertical": bool(vid.get("is_vertical")) or (height > width if (width and height) else False),
+                "raw_meta_text": f"{title} {desc} {tags}",
+            }
+        )
+    return results
+
+
+_BEAUTY_POSITIVE_TERMS = (
+    "golden hour", "sunset", "sunrise", "aerial", "drone", "vibrant", "colorful", "crystal",
+    "turquoise", "bokeh", "macro", "panoramic", "stunning", "cinematic", "reflection", "glowing",
+    "majestic", "luxury", "emerald", "azure", "twilight", "aurora", "waterfall", "bloom",
+    "portrait", "editorial", "dramatic", "pristine", "paradise", "mist", "rays", "sunbeam",
+)
+_BEAUTY_PENALTY_TERMS = (
+    "white background", "isolated", "cutout", "museum case", "scanned", "black and white",
+    "monochrome", "grainy", "blurry", "old archive", "vintage scan", "screenshot",
+)
+
+
+def compute_visual_beauty_score(item: dict[str, Any], prefer_vertical: bool = True) -> float:
+    """Compare verified exact-match videos AND images side by side by visual beauty & quality (0..100).
+
+    Lets a jaw-dropping high-res portrait Unsplash/Pexels/Coverr visual beat a flat/low-res clip
+    regardless of source or media type — strictly AFTER passing the exact-subject match gate.
+    """
+    source = str(item.get("source") or "").lower()
+    is_video = item.get("media_type") == "video"
+    rel = max(0.0, min(1.0, float(item.get("relevance_score") or 0.5)))
+
+    # 1. Curated aesthetic prestige by provider (editorial > stock > documentary fallback)
+    source_scores = {
+        "unsplash": 26.0,
+        "coverr": 26.0,
+        "pexels": 22.0,
+        "pixabay": 16.0,
+        "wikipedia": 12.0,
+        "wikimedia": 10.0,
+        "nasa": 18.0,
+    }
+    score = source_scores.get(source, 8.0)
+
+    # 2. Exact relevance weight (strong match protects against borderline results)
+    score += rel * 24.0
+
+    # 3. Moderate motion bonus (cinematic video gets a lift, but NOT enough to beat a far prettier photo)
+    if is_video:
+        score += 5.0 if source in ("coverr", "pexels", "nasa") else 2.5
+
+    # 4. Resolution / sharpness
+    w = int(item.get("width") or 0)
+    h = int(item.get("height") or 0)
+    max_dim = max(w, h)
+    if max_dim >= 2160:
+        score += 12.0
+    elif max_dim >= 1440:
+        score += 10.0
+    elif max_dim >= 1080:
+        score += 8.0
+    elif max_dim >= 720:
+        score += 4.0
+    elif max_dim > 0:
+        score -= 4.0
+
+    # 5. Orientation fit (vertical/4:5 for Shorts; landscape for long-form)
+    if w > 0 and h > 0:
+        ratio = h / w
+        if prefer_vertical:
+            if ratio >= 1.15:
+                score += 8.0
+            elif ratio >= 0.85:
+                score += 4.0
+        else:
+            if ratio <= 0.72:
+                score += 8.0
+            elif ratio <= 0.9:
+                score += 4.0
+    elif prefer_vertical and item.get("is_vertical"):
+        score += 8.0
+
+    # 6. Community beauty engagement signal (normalized log scale so popular gorgeous shots rise to the top)
+    likes = max(0, int(item.get("likes") or 0))
+    downloads = max(0, int(item.get("downloads") or 0))
+    views = max(0, int(item.get("views") or 0))
+    eng = max(likes, downloads * 2, int(views / 120))
+    if eng > 0:
+        score += min(16.0, math.log10(eng + 1) * 4.5)
+
+    # 7. Scenic / lighting / photographic metadata cues
+    meta = _normalize_text(f"{item.get('title') or ''} {item.get('description') or ''} {item.get('raw_meta_text') or ''}")
+    pos_hits = sum(1 for kw in _BEAUTY_POSITIVE_TERMS if kw in meta)
+    neg_hits = sum(1 for kw in _BEAUTY_PENALTY_TERMS if kw in meta)
+    score += min(9.0, pos_hits * 2.5)
+    score -= min(10.0, neg_hits * 4.0)
+
+    return round(max(0.0, min(100.0, score)), 2)
+
+
 def rank_visual_results_videos_first(
     items: list[dict[str, Any]],
     space_mode: bool = False,
+    prefer_vertical: bool = True,
 ) -> list[dict[str, Any]]:
-    """Order verified items: ALL videos first, then verified high-res images (Wikipedia lead photo prioritized for exactness)."""
-    if space_mode:
-        order = {
-            ("nasa", "video"): 0,
-            ("wikimedia", "video"): 1,
-            ("pixabay", "video"): 2,
-            ("pexels", "video"): 3,
-            ("nasa", "image"): 4,
-            ("wikipedia", "image"): 5,
-            ("wikimedia", "image"): 6,
-            ("pixabay", "image"): 7,
-            ("pexels", "image"): 8,
-        }
-    else:
-        order = {
-            ("wikimedia", "video"): 0,
-            ("pixabay", "video"): 1,
-            ("pexels", "video"): 2,
-            ("nasa", "video"): 3,
-            ("wikipedia", "image"): 4,
-            ("wikimedia", "image"): 5,
-            ("pixabay", "image"): 6,
-            ("pexels", "image"): 7,
-            ("nasa", "image"): 8,
-        }
+    """Compare ALL verified videos and images by visual beauty score (highest beauty first)."""
+    enriched = []
+    for x in items:
+        b_score = compute_visual_beauty_score(x, prefer_vertical=prefer_vertical)
+        if space_mode and x.get("source") == "nasa":
+            b_score = round(min(100.0, b_score + 6.0), 2)
+        enriched.append({**x, "beauty_score": b_score})
     return sorted(
-        items,
+        enriched,
         key=lambda x: (
-            0 if x.get("media_type") == "video" else 1,
+            -float(x.get("beauty_score") or 0.0),
             -round(float(x.get("relevance_score") or 0.0), 2),
-            order.get((x.get("source", ""), x.get("media_type", "")), 9),
+            0 if x.get("media_type") == "video" else 1,
             -(int(x.get("width") or 0) * int(x.get("height") or 0)),
         ),
     )
@@ -981,13 +1192,18 @@ def search_open_visual_media(
     limit_per_bucket: int = 6,
     pixabay_api_key: str = "",
     pexels_api_key: str = "",
+    unsplash_api_key: str = "",
+    coverr_api_key: str = "",
     space_mode: bool | None = None,
+    prefer_vertical: bool = True,
 ) -> list[dict[str, Any]]:
-    """Fetch Wikimedia, NASA, Pixabay, Pexels & Wikipedia media in parallel, ordered videos-first."""
+    """Fetch Unsplash, Coverr, Pexels, Pixabay, Wikimedia, Wikipedia & NASA in parallel and rank by beauty."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     pixa_key = (pixabay_api_key or os.getenv("PIXABAY_API_KEY", "")).strip()
     pex_key = (pexels_api_key or os.getenv("PEXELS_API_KEY", "")).strip()
+    unsp_key = (unsplash_api_key or os.getenv("UNSPLASH_ACCESS_KEY", "")).strip()
+    cov_key = (coverr_api_key or os.getenv("COVERR_API_KEY", "")).strip()
     use_space = is_space_topic(query) if space_mode is None else space_mode
 
     tasks: list[Any] = [
@@ -995,6 +1211,10 @@ def search_open_visual_media(
         lambda: search_wikipedia_lead_image(query, limit=3),
         lambda: search_wikimedia_media(query, "image", limit=limit_per_bucket),
     ]
+    if unsp_key:
+        tasks.append(lambda: search_unsplash_images(query, unsp_key, limit=max(6, limit_per_bucket), prefer_vertical=prefer_vertical))
+    if cov_key:
+        tasks.append(lambda: search_coverr_videos(query, cov_key, limit=max(6, limit_per_bucket)))
     if pixa_key:
         tasks.append(lambda: search_pixabay_media(query, "video", pixa_key, limit=limit_per_bucket))
         tasks.append(lambda: search_pixabay_media(query, "image", pixa_key, limit=limit_per_bucket))
@@ -1006,11 +1226,11 @@ def search_open_visual_media(
         tasks.append(lambda: search_nasa_media(query, "image", limit=limit_per_bucket))
 
     collected: list[dict[str, Any]] = []
-    pool = ThreadPoolExecutor(max_workers=min(6, len(tasks)))
+    pool = ThreadPoolExecutor(max_workers=min(8, len(tasks)))
     try:
         futs = [pool.submit(fn) for fn in tasks]
         try:
-            for fut in as_completed(futs, timeout=16):
+            for fut in as_completed(futs, timeout=18):
                 try:
                     res = fut.result()
                     if res:
@@ -1022,7 +1242,7 @@ def search_open_visual_media(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    return rank_visual_results_videos_first(collected, space_mode=use_space)
+    return rank_visual_results_videos_first(collected, space_mode=use_space, prefer_vertical=prefer_vertical)
 
 
 def search_open_sfx(query: str, freesound_api_key: str = "", limit: int = 6) -> list[dict[str, Any]]:
@@ -1126,27 +1346,30 @@ def fetch_best_visual_media(
     used_urls: set[str] | None = None,
     pixabay_api_key: str = "",
     pexels_api_key: str = "",
+    unsplash_api_key: str = "",
+    coverr_api_key: str = "",
     required_subject: str = "",
     alternate_names: list[str] | None = None,
     must_match_terms: list[str] | None = None,
     forbidden_terms: list[str] | None = None,
     topic_context: str = "",
-    max_budget_sec: float = 40.0,
+    prefer_vertical: bool = True,
+    max_budget_sec: float = 45.0,
 ) -> dict[str, Any] | None:
-    """Download the best EXACT-MATCH visual for `required_subject` within a strict time budget.
+    """Download the single MOST BEAUTIFUL exact-match video or image across ALL sources.
 
     Strategy:
-      1. Search all provided queries in parallel across video & image sources (NASA only for space topics).
+      1. Search ALL configured sources (Unsplash, Coverr, Pexels, Pixabay, Wikimedia, Wikipedia, NASA)
+         in parallel across the subject queries.
       2. STRICTLY filter EVERY candidate with `score_media_relevance` against its own metadata.
-      3. Pick the highest-scoring EXACT-MATCH VIDEO first.
-      4. If NO video passes the exact-match gate, switch cleanly to the highest-scoring
-         EXACT-MATCH high-resolution IMAGE (Wikipedia lead photo / Wikimedia / Pixabay / Pexels).
-      5. Never return an unrelated stock or NASA video, and never hang past `max_budget_sec`!
+      3. Compare ALL verified videos AND images side by side using `compute_visual_beauty_score`.
+      4. Download ONLY the highest-beauty winner and discard the rest (falling back cleanly to
+         the next highest-beauty verified candidate if a download fails).
     """
     import time
 
     started = time.monotonic()
-    search_deadline = started + min(22.0, max_budget_sec * 0.55)
+    search_deadline = started + min(24.0, max_budget_sec * 0.55)
     total_deadline = started + max_budget_sec
 
     used = used_urls if used_urls is not None else set()
@@ -1162,14 +1385,13 @@ def fetch_best_visual_media(
             seen_q.add(q.lower())
             ordered_queries.append(q)
 
-    verified_videos: list[dict[str, Any]] = []
-    verified_images: list[dict[str, Any]] = []
+    verified_all: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     rejected_count = 0
     reject_reasons: dict[str, int] = {}
     dl_errors: list[str] = []
 
-    for q in ordered_queries[:3]:
+    for q in ordered_queries[:2]:
         if time.monotonic() >= search_deadline:
             break
         try:
@@ -1178,7 +1400,10 @@ def fetch_best_visual_media(
                 limit_per_bucket=6,
                 pixabay_api_key=pixabay_api_key,
                 pexels_api_key=pexels_api_key,
+                unsplash_api_key=unsplash_api_key,
+                coverr_api_key=coverr_api_key,
                 space_mode=space_mode,
+                prefer_vertical=prefer_vertical,
             )
         except Exception as exc:
             dl_errors.append(f"search:{str(exc)[:50]}")
@@ -1201,21 +1426,21 @@ def fetch_best_visual_media(
                 key_reason = reason.split("(")[0].strip()
                 reject_reasons[key_reason] = reject_reasons.get(key_reason, 0) + 1
                 continue
-            enriched = {**item, "relevance_score": score, "match_reason": reason}
-            if item["media_type"] == "video":
-                verified_videos.append(enriched)
-            else:
-                verified_images.append(enriched)
+            verified_all.append({**item, "relevance_score": score, "match_reason": reason})
 
-        # Early stop when we already have a strong exact-match video OR exact Wikipedia photo + another image
-        if any(v["relevance_score"] >= 0.80 for v in verified_videos):
-            break
-        if any(im["source"] == "wikipedia" and im["relevance_score"] >= 0.80 for im in verified_images) and len(verified_images) >= 2 and q != ordered_queries[0]:
-            break
-
-    ranked = rank_visual_results_videos_first(verified_videos, space_mode=space_mode) + rank_visual_results_videos_first(
-        verified_images, space_mode=space_mode
+    # Compare ALL verified videos AND images together by visual beauty score!
+    ranked = rank_visual_results_videos_first(
+        verified_all, space_mode=space_mode, prefer_vertical=prefer_vertical
     )
+    if ranked:
+        top_preview = ", ".join(
+            f"{c['source']}:{c['media_type']}({c.get('beauty_score', 0):.1f})"
+            for c in ranked[:4]
+        )
+        print(
+            f"    [beauty-compare] '{subject}' compared {len(ranked)} verified candidate(s): {top_preview}",
+            flush=True,
+        )
 
     dl_attempts = 0
     max_dl_attempts = 5
@@ -1255,6 +1480,7 @@ def fetch_best_visual_media(
                     "url": try_url,
                     "path": str(dest),
                     "provider": item["source"],
+                    "compared_count": len(ranked),
                     "rejected_off_topic": rejected_count,
                 }
             except Exception as exc:

@@ -2534,16 +2534,37 @@ def upload_to_youtube(
                 ".webp": "image/webp",
             }
             thumb_mime = mime_map.get(thumbnail_path.suffix.lower(), "image/jpeg")
-            try:
-                youtube.thumbnails().set(
-                    videoId=video_id,
-                    media_body=MediaFileUpload(str(thumbnail_path), mimetype=thumb_mime, resumable=False),
-                ).execute()
-                result["thumbnail"] = f"uploaded_raw:{thumbnail_path.name}"
-                log(f"  [thumbnail] attached raw unedited thumbnail '{thumbnail_path.name}' to YouTube video {video_id}")
-            except Exception as exc:
-                result["thumbnail"] = f"failed:{str(exc)[:120]}"
-                log(f"::warning::Could not set custom YouTube thumbnail '{thumbnail_path.name}': {exc}")
+            last_exc: Exception | None = None
+            for attempt, delay_sec in enumerate((0, 10, 20), start=1):
+                if delay_sec:
+                    log(
+                        f"  [thumbnail] waiting {delay_sec}s before retry {attempt}/3 "
+                        f"for YouTube video {video_id}..."
+                    )
+                    time.sleep(delay_sec)
+                try:
+                    youtube.thumbnails().set(
+                        videoId=video_id,
+                        media_body=MediaFileUpload(str(thumbnail_path), mimetype=thumb_mime, resumable=False),
+                    ).execute()
+                    result["thumbnail"] = f"uploaded_raw:{thumbnail_path.name}"
+                    log(
+                        f"  [thumbnail] attached raw unedited thumbnail '{thumbnail_path.name}' "
+                        f"to YouTube video {video_id}"
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    http_status = getattr(getattr(exc, "resp", None), "status", None)
+                    log(f"  [thumbnail] attempt {attempt}/3 failed for '{thumbnail_path.name}': {exc}")
+                    if http_status in (401, 403):
+                        break
+            if last_exc is not None:
+                result["thumbnail"] = f"failed:{str(last_exc)[:120]}"
+                log(
+                    f"::warning::Could not set custom YouTube thumbnail '{thumbnail_path.name}': {last_exc}"
+                )
     return result
 
 
@@ -2575,6 +2596,8 @@ def run_visual_short_pipeline(
     history = _load_history(history_path)
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
+    unsplash_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
+    coverr_key = os.getenv("COVERR_API_KEY", "").strip()
     freesound_key = os.getenv("FREESOUND_API_KEY", "").strip()
     log(
         f"Short visual mode (no voiceover): topic({LISTICLE_INTRO_SEC:.1f}s) -> "
@@ -2665,11 +2688,14 @@ def run_visual_short_pipeline(
                             used_urls=attempt_used_urls,
                             pixabay_api_key=pixabay_key,
                             pexels_api_key=pexels_key,
+                            unsplash_api_key=unsplash_key,
+                            coverr_api_key=coverr_key,
                             required_subject=current_item["name"],
                             alternate_names=alt_names,
                             must_match_terms=current_item.get("must_match_terms"),
                             forbidden_terms=current_item.get("forbidden_terms"),
                             topic_context=listicle["chosen_topic"],
+                            prefer_vertical=True,
                         )
                     else:
                         media = _generate_fallback_backdrop(media_dir / f"offline_bg_{idx:02d}.png", width, height, idx)
@@ -3032,6 +3058,8 @@ def run_pipeline(
 
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
+    unsplash_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
+    coverr_key = os.getenv("COVERR_API_KEY", "").strip()
     freesound_key = os.getenv("FREESOUND_API_KEY", "").strip()
 
     with tempfile.TemporaryDirectory(prefix="yt_auto_") as tmp:
@@ -3108,8 +3136,11 @@ def run_pipeline(
                         used_urls=used_urls,
                         pixabay_api_key=pixabay_key,
                         pexels_api_key=pexels_key,
+                        unsplash_api_key=unsplash_key,
+                        coverr_api_key=coverr_key,
                         required_subject=sc["visual_cue"],
                         topic_context=script["chosen_topic"],
+                        prefer_vertical=False,
                     )
                 if not media:
                     media = _generate_fallback_backdrop(media_dir / f"bg_{scene_idx:03d}.png", width, height, scene_idx)
