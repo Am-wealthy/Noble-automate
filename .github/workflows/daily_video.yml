@@ -215,6 +215,16 @@ jobs:
           ls -lh public/assets/aistudio/*.mp3 || true
           python pipelines/auto_youtube.py "${ARGS[@]}"
 
+      - name: Thumbnail queue status summary
+        if: always()
+        run: |
+          if [ -f output/thumbnail_status.txt ]; then
+            echo "### Thumbnail Queue" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat output/thumbnail_status.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Save rendered video & blueprint artifact
         if: always()
         uses: actions/upload-artifact@v4

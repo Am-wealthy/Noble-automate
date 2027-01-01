@@ -63,77 +63,86 @@ from voiceover_guard import (  # noqa: E402
     verify_audio_matches_video,
 )
 
+STARTER_TOPICS_SHORT = (
+    "5 Most Beautiful Currencies in the World",
+)
+
+STARTER_TOPICS_LONG = (
+    "The Most Beautiful Currencies in the World and the Stories Behind Them",
+)
+
 DEFAULT_TOPICS_SHORT = (
-    "5 Most Expensive Places in the World",
+    "5 Most Beautiful Currencies in the World",
     "5 Most Beautiful Animals on Earth",
-    "5 Rarest Animals Almost Gone Forever",
-    "5 Deepest Places in the Ocean",
-    "5 Largest Megastructures Ever Built",
-    "5 Fastest Animals on the Planet",
-    "5 Most Incredible Natural Wonders on Earth",
-    "5 Strangest Glowing Creatures in the Deep Sea",
-    "5 Tallest Waterfalls Hidden Around the World",
-    "5 Most Dangerous Roads Ever Built",
-    "5 Oldest Living Trees Still Alive Today",
-    "5 Most Colorful Landscapes That Look Fake",
-    "5 Biggest Volcano Eruptions in Human History",
-    "5 Smallest Countries You Can Walk Across",
-    "5 Most Amazing Bird Migrations on Earth",
-    "5 Most Mysterious Underwater Ruins",
-    "5 Highest Bridges Above the Clouds",
-    "5 Most Extreme Deserts on the Planet",
-    "5 Weirdest Weather Phenomena Ever Filmed",
-    "5 Most Extraordinary Coral Reefs on Earth",
-    "5 Largest Caves Big Enough for Weather Inside",
-    "5 Most Intelligent Animals Besides Humans",
-    "5 Abandoned Cities Reclaimed by Nature",
-    "5 Most Powerful Telescopes Looking Into Space",
+    "5 Most Beautiful Tribes and Traditional Cultures in the World",
+    "5 Most Beautiful Birds on the Planet",
+    "5 Most Beautiful Places in the World",
+    "5 Most Beautiful Flowers Ever Discovered",
+    "5 Most Beautiful Wild Horses in the World",
+    "5 Most Beautiful Butterflies on Earth",
+    "5 Most Beautiful Gemstones Found in Nature",
+    "5 Most Beautiful Islands You Can Actually Visit",
+    "5 Most Beautiful Waterfalls on the Planet",
+    "5 Most Beautiful Traditional Outfits Around the World",
+    "5 Most Beautiful Castles Still Standing Today",
+    "5 Most Beautiful Villages Hidden in the Mountains",
+    "5 Most Beautiful Mosques Ever Built",
+    "5 Most Beautiful Libraries in the World",
+    "5 Most Beautiful Lakes That Look Unreal",
+    "5 Most Beautiful Beaches With Crystal Water",
+    "5 Most Beautiful Cathedrals on Earth",
+    "5 Most Beautiful Forests on the Planet",
+    "5 Most Beautiful Fish in the Ocean",
+    "5 Most Beautiful Gardens in the World",
+    "5 Most Beautiful Big Cats Alive Today",
+    "5 Most Beautiful Palaces Still Standing",
+    "5 Most Beautiful Coral Reefs on Earth",
 )
 
 DEFAULT_TOPICS_LONG = (
-    "How Apollo 11 Landed on the Moon With Less Memory Than a Smartwatch",
-    "How One Tiny Software Bug Cost $440 Million in 45 Minutes",
-    "How a Jet Engine Compresses Air at 30,000 Feet",
-    "Why Ships Made of Heavy Steel Never Sink",
-    "How GPS Satellites Know Your Exact Spot on Earth",
-    "How Underwater Fiber Cables Carry the Whole Internet",
-    "How Skyscrapers Survive Massive Earthquakes Without Falling",
-    "How Noise-Canceling Headphones Erase Sound With More Sound",
-    "How Lightning Actually Forms Inside a Storm Cloud",
-    "How Submarines Dive Thousands of Feet and Come Back Up",
-    "How the Panama Canal Lifts Giant Ships Over Mountains",
-    "How Satellites Stay in Orbit Without Falling to Earth",
-    "How Suspension Bridges Hold Thousands of Tons Over Water",
-    "How Nuclear Submarines Run for Years Without Refueling",
-    "How MRI Machines See Inside Your Body Without X-Rays",
-    "How Deep-Sea Animals Survive Crushing Ocean Pressure",
+    "The Most Beautiful Currencies in the World and the Stories Behind Them",
+    "The Most Beautiful Animals on Earth and What Makes Them Extraordinary",
+    "The Most Beautiful Tribes and Living Cultural Traditions Around the World",
+    "The Most Beautiful Places on Earth That Look Almost Unreal",
+    "The Most Beautiful Birds in Nature and Their Incredible Plumage",
+    "The Most Beautiful Flowers and Gardens Around the World",
+    "The Most Beautiful Castles and Palaces Ever Built",
+    "The Most Beautiful Islands and Turquoise Beaches on the Planet",
+    "The Most Beautiful Gemstones and Crystals Formed by Nature",
+    "The Most Beautiful Traditional Attire and Art Forms Across Cultures",
+    "The Most Beautiful Mountain Villages and Hidden Landscapes on Earth",
+    "The Most Beautiful Waterfalls and Lakes Across Every Continent",
+    "The Most Beautiful Historic Libraries and Cathedrals in the World",
 )
+
+THUMBNAILS_DIR = REPO_ROOT / "public" / "assets" / "thumbnails"
+THUMBNAIL_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 
 # Exact 4 user-uploaded background music tracks for Shorts
 SHORT_BGM_TRACKS = (
     {
         "id": "1",
         "path": REPO_ROOT / "public" / "assets" / "aistudio" / "sub_clair-music-background-631831_97cf04e9.mp3",
-        "label": "Upbeat Warm Groove (places, luxury, travel, cities)",
-        "keywords": ("expensive", "luxury", "rich", "billion", "city", "cities", "place", "places", "island", "house", "hotel", "travel", "gold", "country", "countries"),
+        "label": "Upbeat Warm Groove (currencies, places, tribes, cultures, luxury, travel, villages)",
+        "keywords": ("currency", "currencies", "banknote", "banknotes", "money", "coin", "coins", "expensive", "luxury", "rich", "billion", "city", "cities", "place", "places", "island", "house", "hotel", "travel", "gold", "country", "countries", "tribe", "tribes", "culture", "cultural", "outfit", "outfits", "dress", "attire", "village", "villages"),
     },
     {
         "id": "2",
         "path": REPO_ROOT / "public" / "assets" / "aistudio" / "alex-morgan-background-music-545525_4eb9fcfd.mp3",
-        "label": "Uplifting Acoustic Nature (animals, oceans, wonders)",
-        "keywords": ("beautiful", "animal", "animals", "bird", "ocean", "sea", "nature", "forest", "wonder", "wonders", "colorful", "wildlife", "reef", "tree", "waterfall"),
+        "label": "Uplifting Acoustic Nature (animals, birds, flowers, oceans, wonders)",
+        "keywords": ("beautiful", "animal", "animals", "bird", "birds", "ocean", "sea", "nature", "forest", "forests", "wonder", "wonders", "colorful", "wildlife", "reef", "reefs", "tree", "waterfall", "waterfalls", "flower", "flowers", "garden", "gardens", "butterfly", "butterflies", "horse", "horses", "lake", "lakes", "beach", "beaches", "fish", "cat", "cats"),
     },
     {
         "id": "3",
         "path": REPO_ROOT / "public" / "assets" / "aistudio" / "arpmedia-piano-background-music-577850_44cd9d48.mp3",
-        "label": "Emotional Minimalist Piano (rare, endangered, small in number)",
-        "keywords": ("rare", "rarest", "endangered", "extinct", "small in number", "disappearing", "almost gone", "last", "fewest", "abandoned", "mystery", "ruins", "deepest"),
+        "label": "Emotional Minimalist Piano (rare, peaceful, hidden, historic beauty)",
+        "keywords": ("rare", "rarest", "endangered", "extinct", "small in number", "disappearing", "almost gone", "last", "fewest", "abandoned", "mystery", "ruins", "deepest", "hidden", "historic"),
     },
     {
         "id": "4",
         "path": REPO_ROOT / "public" / "assets" / "aistudio" / "nastelbom-background-music-617066_4cfc10ed.mp3",
-        "label": "Modern Clean Plucks (science, megastructures, speed, space)",
-        "keywords": ("fast", "fastest", "largest", "biggest", "tallest", "space", "planet", "mega", "building", "science", "tech", "fact", "record", "bridge", "telescope", "volcano"),
+        "label": "Modern Clean Plucks (castles, palaces, gemstones, architecture, art)",
+        "keywords": ("fast", "fastest", "largest", "biggest", "tallest", "space", "planet", "mega", "building", "science", "tech", "fact", "record", "bridge", "telescope", "volcano", "castle", "castles", "palace", "palaces", "gem", "gems", "gemstone", "gemstones", "crystal", "mosque", "mosques", "library", "libraries", "cathedral", "cathedrals"),
     },
 )
 
@@ -248,11 +257,19 @@ def _load_history(history_path: Path) -> dict[str, Any]:
                     "used_titles": [str(x) for x in raw.get("used_titles", []) if x],
                     "used_items": [str(x) for x in raw.get("used_items", []) if x],
                     "used_urls": [str(x) for x in raw.get("used_urls", []) if x],
+                    "used_thumbnails": [str(x) for x in raw.get("used_thumbnails", []) if x],
                     "last_bgm_id": str(raw.get("last_bgm_id", "")),
                 }
         except Exception:
             pass
-    return {"used_topics": [], "used_titles": [], "used_items": [], "used_urls": [], "last_bgm_id": ""}
+    return {
+        "used_topics": [],
+        "used_titles": [],
+        "used_items": [],
+        "used_urls": [],
+        "used_thumbnails": [],
+        "last_bgm_id": "",
+    }
 
 
 def _save_history(history_path: Path, history: dict[str, Any]) -> None:
@@ -265,12 +282,114 @@ def _save_history(history_path: Path, history: dict[str, Any]) -> None:
             "used_titles": history.get("used_titles", [])[-120:],
             "used_items": history.get("used_items", [])[-250:],
             "used_urls": history.get("used_urls", [])[-300:],
+            "used_thumbnails": history.get("used_thumbnails", [])[-1000:],
             "last_bgm_id": str(history.get("last_bgm_id", "")),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         history_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     except Exception as exc:
         log(f"  [history] could not save history: {exc}")
+
+
+def _sha256_short(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _pick_next_unused_thumbnail(history: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    """Pick ONE unused raw thumbnail image from public/assets/thumbnails/ without editing or adding text.
+
+    Tracks both filename and SHA-256 hash in history['used_thumbnails'] so images are NEVER reused.
+    Returns metadata describing status ('ready' | 'exhausted'), copied output path, keys to record, and remaining count.
+    """
+    import shutil
+
+    THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
+    used_set = {str(x).strip().lower() for x in history.get("used_thumbnails", []) if x}
+    candidates = sorted(
+        [
+            p
+            for p in THUMBNAILS_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() in THUMBNAIL_EXTENSIONS and not p.name.startswith(".")
+        ],
+        key=lambda p: p.name.lower(),
+    )
+
+    unused: list[tuple[Path, str, str]] = []
+    for p in candidates:
+        name_key = f"name:{p.name.lower()}"
+        hash_key = f"sha256:{_sha256_short(p)}"
+        if name_key not in used_set and hash_key not in used_set:
+            unused.append((p, name_key, hash_key))
+
+    status_file = out_dir / "thumbnail_status.txt"
+    if not unused:
+        msg = (
+            "No unused thumbnail images left in public/assets/thumbnails/! "
+            "Please upload more images so future videos get custom thumbnails (no images will be reused or edited)."
+        )
+        log(f"::warning::{msg}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        status_file.write_text(f"STATUS: EXHAUSTED\nREMAINING: 0\nMESSAGE: {msg}\n", encoding="utf-8")
+        return {
+            "status": "exhausted",
+            "source_path": None,
+            "output_path": None,
+            "record_keys": [],
+            "remaining_after": 0,
+            "message": msg,
+        }
+
+    chosen_path, name_key, hash_key = unused[0]
+    remaining_after = len(unused) - 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = out_dir / f"thumbnail{chosen_path.suffix.lower()}"
+    # Copy byte-for-byte — NEVER edit, crop, resize, or write text onto user-supplied thumbnails!
+    shutil.copy2(chosen_path, dest_path)
+
+    size_mb = dest_path.stat().st_size / (1024 * 1024)
+    note = ""
+    if size_mb > 2.0:
+        note = f" (note: {size_mb:.2f} MB exceeds YouTube's 2 MB API thumbnail limit; kept untouched)"
+        log(f"::warning::Thumbnail '{chosen_path.name}' is {size_mb:.2f} MB (over YouTube's 2 MB API limit). Keeping it completely unedited.")
+
+    if remaining_after == 0:
+        warn = (
+            f"Used the LAST unused thumbnail image ('{chosen_path.name}'). "
+            "Please send/upload more thumbnail images before the next video runs!"
+        )
+        log(f"::warning::{warn}")
+        status_file.write_text(
+            f"STATUS: LAST_USED\nUSED: {chosen_path.name}\nREMAINING: 0\nMESSAGE: {warn}\n",
+            encoding="utf-8",
+        )
+    elif remaining_after <= 2:
+        warn = f"Using raw thumbnail '{chosen_path.name}'{note}. Low queue: only {remaining_after} unused image(s) left — send more soon!"
+        log(f"::warning::{warn}")
+        status_file.write_text(
+            f"STATUS: LOW\nUSED: {chosen_path.name}\nREMAINING: {remaining_after}\nMESSAGE: {warn}\n",
+            encoding="utf-8",
+        )
+    else:
+        log(f"  [thumbnail] using raw unedited '{chosen_path.name}'{note} ({remaining_after} unused left)")
+        status_file.write_text(
+            f"STATUS: OK\nUSED: {chosen_path.name}\nREMAINING: {remaining_after}\nMESSAGE: Raw image copied untouched.\n",
+            encoding="utf-8",
+        )
+
+    return {
+        "status": "ready",
+        "source_path": chosen_path,
+        "output_path": dest_path,
+        "record_keys": [name_key, hash_key],
+        "remaining_after": remaining_after,
+        "message": f"Used raw image '{chosen_path.name}' ({remaining_after} left)",
+    }
 
 
 def _gemini_models() -> tuple[str, ...]:
@@ -318,17 +437,41 @@ def _is_transient_gemini_error(exc: Exception) -> bool:
     )
 
 
+def _build_fast_json_config(types: Any, *, max_output_tokens: int = 1600) -> tuple[Any, Any]:
+    """Return (preferred_fast_cfg, plain_fallback_cfg) for fast structured JSON generation."""
+    plain = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        max_output_tokens=max_output_tokens,
+    )
+    try:
+        thinking_level = None
+        tl_enum = getattr(types, "ThinkingLevel", None)
+        if tl_enum is not None:
+            thinking_level = getattr(tl_enum, "MINIMAL", None) or getattr(tl_enum, "LOW", None)
+        if thinking_level is not None and hasattr(types, "ThinkingConfig"):
+            fast = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                max_output_tokens=max_output_tokens,
+                thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+            )
+            return fast, plain
+    except Exception:
+        pass
+    return plain, plain
+
+
 def _generate_json_with_resilience(
     client: Any,
     prompt: str,
     *,
     label: str,
-    timeout_sec: float = 50.0,
+    timeout_sec: float = 75.0,
     min_call_timeout_sec: float = 20.0,
     max_rounds: int = 3,
-    wall_budget_sec: float = 240.0,
+    wall_budget_sec: float = 300.0,
     preferred_model: str | None = None,
     validate_fn: Any = None,
+    max_output_tokens: int = 1600,
 ) -> tuple[Any, str]:
     """Call Gemini JSON generation across healthy models with bounded exponential backoff on 503/429 spikes."""
     from google.genai import types
@@ -337,9 +480,10 @@ def _generate_json_with_resilience(
         dict.fromkeys([m for m in (preferred_model, *_gemini_models()) if m])
     )
     dead_models: set[str] = set()
+    no_thinking_models: set[str] = set()
     errors: list[str] = []
     started = time.monotonic()
-    cfg = types.GenerateContentConfig(response_mime_type="application/json")
+    fast_cfg, plain_cfg = _build_fast_json_config(types, max_output_tokens=max_output_tokens)
     budget_exhausted = False
 
     for round_idx in range(1, max_rounds + 1):
@@ -360,12 +504,13 @@ def _generate_json_with_resilience(
                     budget_exhausted = True
                     break
                 call_timeout = min(timeout_sec, remaining)
+                use_cfg = plain_cfg if model_name in no_thinking_models else fast_cfg
                 try:
                     resp = _generate_content_with_timeout(
                         client,
                         model_name,
                         prompt,
-                        cfg,
+                        use_cfg,
                         timeout_sec=call_timeout,
                         label=f"{label}:r{round_idx}" if parse_try == 1 else f"{label}:r{round_idx}-fix",
                     )
@@ -374,6 +519,17 @@ def _generate_json_with_resilience(
                     return result, model_name
                 except Exception as exc:
                     err_s = str(exc).replace("\n", " ").strip()
+                    err_low = err_s.lower()
+                    # If this model rejects thinking_config, fall back to plain config immediately on the same model.
+                    if (
+                        model_name not in no_thinking_models
+                        and use_cfg is not plain_cfg
+                        and ("thinking" in err_low or ("invalid_argument" in err_low and "400" in err_low))
+                    ):
+                        log(f"  [{label}] {model_name} rejected thinking_config; retrying without it")
+                        no_thinking_models.add(model_name)
+                        continue
+
                     short_err = f"{model_name} (r{round_idx}): {err_s[:160]}"
                     errors.append(short_err)
                     log(f"  [{label}] retry after error: {short_err}")
@@ -419,7 +575,7 @@ def _generate_json_with_resilience(
     raise RuntimeError(f"{label} generation failed after {max_rounds} rounds: {summary}")
 
 
-def _make_genai_client(api_key: str, timeout_ms: int = 65000) -> Any:
+def _make_genai_client(api_key: str, timeout_ms: int = 85000) -> Any:
     """Create a Gemini client with a per-request HTTP timeout (backed by our daemon-thread hard cap)."""
     from google import genai
     from google.genai import types
@@ -474,6 +630,11 @@ def _generate_content_with_timeout(
 def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str, test_offline: bool) -> str:
     """Pick a completely fresh, interesting topic never used in prior runs."""
     used_norm = {re.sub(r"[^a-z0-9]+", " ", t.lower()).strip() for t in history.get("used_topics", []) + history.get("used_titles", [])}
+    starters = STARTER_TOPICS_SHORT if video_format == "short" else STARTER_TOPICS_LONG
+    for st in starters:
+        st_norm = re.sub(r"[^a-z0-9]+", " ", st.lower()).strip()
+        if st_norm and st_norm not in used_norm:
+            return st
     pool = DEFAULT_TOPICS_SHORT if video_format == "short" else DEFAULT_TOPICS_LONG
 
     # Try Gemini fresh topic invention first during real runs so videos stay endlessly diverse!
@@ -485,16 +646,18 @@ def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str,
             avoid = "\n".join(f"- {t}" for t in history.get("used_topics", [])[-25:]) or "- (none yet)"
             if video_format == "short":
                 style_hint = (
-                    "Invent ONE super fascinating, curiosity-sparking '5 Most ...' or '5 ...' visual countdown topic "
-                    "about iconic, heavily photographed real-world subjects: famous landmarks, cities, luxury places, "
-                    "bridges, castles, waterfalls, volcanoes, mountains, rare/beautiful animals, birds, space wonders, "
-                    "or record-breaking engineering. AVOID invisible/unphotographed topics like 'deepest ocean trenches' "
-                    "or 'submerged lost cities' that only have maps or sonar scans."
+                    "Invent ONE captivating, heavily photographed '5 Most Beautiful ...' visual countdown topic "
+                    "STRICTLY inside the 'MOST BEAUTIFUL' niche: most beautiful currencies and banknotes, animals, birds, "
+                    "tribes and traditional cultures, places, islands, beaches, flowers, gardens, waterfalls, lakes, forests, "
+                    "butterflies, horses, big cats, fish, gemstones, traditional outfits, castles, palaces, mosques, libraries, "
+                    "cathedrals, villages, or anything genuinely classified as breathtakingly beautiful. "
+                    "Respectful, accurate, real-world subjects ONLY — avoid invisible/unphotographed topics."
                 )
             else:
                 style_hint = (
-                    "Invent ONE gripping, deeply curious educational documentary topic explaining how something "
-                    "extraordinary works or happened (engineering, space, nature, history, science, technology)."
+                    "Invent ONE captivating documentary topic STRICTLY inside the 'MOST BEAUTIFUL' niche "
+                    "(most beautiful currencies, animals, tribes and living cultures, places, birds, flowers, gemstones, "
+                    "architecture, traditional attire, or natural wonders around the world)."
                 )
             prompt = (
                 f"{style_hint}\n"
@@ -887,45 +1050,23 @@ def generate_visual_listicle_with_gemini(
         if avoid_list:
             avoid_block = f"\nNEVER reuse any of these previously featured items: {avoid_list}\n"
 
-    prompt = f"""You are an expert short-form video scriptwriter and showrunner. Write ONE factually tight, smoothly narrated, glitch-free YouTube Short strictly about: "{topic}"
+    prompt = f"""Create a visual YouTube Short countdown (NO voiceover) strictly about: "{topic}"
 {avoid_block}
-1. HARD FACT & PREMISE GATE (NO OFF-TOPIC FILLER)
-- Every single item in the list MUST strictly satisfy the exact promise in the title.
-- If the title specifies a constraint (e.g., "carved out of living rock", "underwater", "no electricity"), verify each item actually meets it. NEVER pad a list with loosely related masonry, ruins, or generic examples just to hit 5 items—swap in a real match or reduce the count.
-- Cut any item whose core claim cannot be stated in one clear, accurate sentence.
-- Every subject MUST be a real, well-known, heavily photographed subject matching its exact official/Wikipedia name.
+Rules:
+- Pick 5 real, famous, heavily photographed items that strictly match "{topic}" (use exact official/Wikipedia names; reduce to 3-4 rather than padding off-topic filler).
+- `label`: 1-4 crisp words shown on a black title card before each item's photo/video.
+- `caption_text`: ONE short, accurate, captivating sentence (7-13 words) shown on the photo/video for 3.5 seconds. Plain English, complete sentence ending with `.`, `!`, or `?`.
+- `visual_query`: exact subject name + clear photo description for real Wikimedia/stock search.
+- `subject_type`: one of `real_photo`, `drone`, `macro`, `diagram`, `map`.
+- `forbidden_terms`: include `["watercolor", "sketch", "cartoon", "costume", "green screen"]`.
+- `hook.caption_text`: crisp topic headline matching `title`.
+- `cta.comment_question`: short closing question for viewers.
 
-2. SENTENCE-COMPLETION & SEAM LOCK (ZERO CUTOFFS)
-- Every beat (`hook`, every `item`, and `cta`) MUST be a complete, grammatically finished sentence ending with terminal punctuation (`.`, `?`, or `!`).
-- NEVER truncate a sentence mid-clause or end a beat on a dangling word (`often`, `made of`, `which`, `and`, `the`, `in`, `them`).
-- Keep each item's spoken line to 10–14 words so it fits comfortably with zero hard audio cuts.
-- Open immediately with a 4–7 word hook. No throat-clearing, no bloated intro.
-
-3. SEPARATE `caption_text` FROM `tts_text` (NATURAL PRONUNCIATION — NEVER SPELL LETTERS)
-- Always output two separate fields per beat:
-  - `caption_text`: exact, properly spelled names, acronyms, and terms for on-screen subtitles. Straight to the point, plain natural English.
-  - `tts_text`: plain natural spoken English matching `caption_text`. NEVER use ALL-CAPS hyphenated syllable blocks like `lah-lee-BEH-lah`, `ahl-KAHZ-neh`, or `buh-SAWLT` — those make TTS spell words out letter-by-letter! Use normal Title/lowercase spelling so every word is spoken smoothly.
-- For `hook`, write the exact crisp short topic/title statement straight to the point (e.g., matching `title` verbatim).
-- Use natural contractions (`it's`, `don't`, `you'll`) and smooth pacing so the narrator sounds human, not like a robotic index card reader.
-
-4. CLEAN VISUAL & OVERLAY RULES (NO GHOSTING OR OVERLAP)
-- The `hook` title banner is ONLY for the opening card (fades out cleanly after it's spoken, NEVER behind items #5–#1).
-- Every visual gets ONE clean `visual_query` (strictly containing the real subject name), a `subject_type` (`real_photo`, `drone`, `macro`, `diagram`, or `map`), and `forbidden_terms` (always exclude watercolor sketches, cartoons, costumes, stock metaphors, and unkeyed green screens, plus any homonym traps).
-- Reserve a separate `cta` end-card beat (1.5–2.0s) with `caption_text`, `tts_text`, and `comment_question`.
-
-5. PRE-OUTPUT SELF-CHECK (MANDATORY)
-Before returning JSON, verify:
-- Does every item strictly match the title's premise?
-- Does every `caption_text` and `tts_text` end with complete punctuation (`.`, `?`, or `!`) and NO dangling word?
-- Does `tts_text` contain ZERO ALL-CAPS syllable chunks or weird symbols that could be spelled letter-by-letter?
-- Is total spoken word count between 85 and 125 words (clean 35–48 second runtime)?
-
-Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commentary):
+Return ONLY valid JSON:
 {{
-  "title": "",
+  "title": "{topic}",
   "hook": {{
     "caption_text": "",
-    "tts_text": "",
     "visual_query": "",
     "subject_type": "real_photo",
     "forbidden_terms": ["watercolor", "sketch", "cartoon", "costume", "green screen"]
@@ -935,7 +1076,6 @@ Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commen
       "rank": 5,
       "label": "",
       "caption_text": "",
-      "tts_text": "",
       "visual_query": "",
       "subject_type": "real_photo",
       "forbidden_terms": ["watercolor", "sketch", "cartoon", "costume", "green screen"]
@@ -943,7 +1083,6 @@ Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commen
   ],
   "cta": {{
     "caption_text": "",
-    "tts_text": "",
     "comment_question": ""
   }}
 }}"""
@@ -953,9 +1092,10 @@ Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commen
             client,
             prompt,
             label="listicle",
-            timeout_sec=50.0,
+            timeout_sec=75.0,
             max_rounds=3,
-            wall_budget_sec=240.0,
+            wall_budget_sec=300.0,
+            max_output_tokens=1400,
             validate_fn=lambda data: _normalize_listicle(data, topic, strict=True),
         )
         log(f"  [listicle] generated with {used_model} ({len(normalized['items'])} items, {normalized['total_spoken_words']} words)")
@@ -970,29 +1110,23 @@ def _verify_listicle_with_gemini(
     client: Any,
     model_name: str,
 ) -> dict[str, Any]:
-    """Hard fact/premise audit: verify EVERY item satisfies the exact title constraint and ends with clean complete sentences."""
+    """Quick factual premise audit: ensure every item literally satisfies the topic title."""
     compact = _to_strict_showrunner_json(listicle)
-    audit_prompt = f"""Audit this short-form script STRICTLY against the Hard Fact & Premise Gate.
-Title / Premise: "{listicle['title']}" (Topic: "{topic}")
-Script JSON: {json.dumps(compact, ensure_ascii=False)}
+    audit_prompt = f"""Check if every item literally matches "{listicle['title']}" (Topic: "{topic}").
+JSON: {json.dumps(compact, ensure_ascii=False)}
 
-Check every single item:
-1. Does `label` + its claim in `caption_text` LITERALLY satisfy EVERY constraint in "{listicle['title']}"? (If NO — e.g., masonry/ruins when the title says "carved out of living rock" — replace it with a real verified match or DROP it rather than padding off-topic filler!)
-2. Does EVERY `caption_text` and `tts_text` (hook, items, cta) end with complete terminal punctuation (`.`, `?`, `!`) and NO dangling word?
-3. Are ALL tricky foreign names, people, species, or technical terms phonetically respelled in `tts_text` while keeping exact spelling in `caption_text`?
-4. Is every `visual_query` anchored strictly to that item's exact real subject name with a valid `subject_type` (`real_photo`, `drone`, `macro`, `diagram`, `map`)?
-
-If changes are needed, return the FULL revised JSON in the exact same schema (`title`, `hook`, `items`, `cta`).
-If everything already passes 100%, return {{"ok": true, "items": []}}."""
+If every item is real, heavily photographed, and strictly matches the title with complete sentences, return {{"ok": true, "items": []}}.
+Otherwise return the FULL revised JSON (`title`, `hook`, `items`, `cta`) replacing or dropping any off-topic item."""
     try:
         verdict, _ = _generate_json_with_resilience(
             client,
             audit_prompt,
             label="audit",
-            timeout_sec=25.0,
+            timeout_sec=35.0,
             max_rounds=2,
-            wall_budget_sec=55.0,
+            wall_budget_sec=75.0,
             preferred_model=model_name,
+            max_output_tokens=1200,
         )
         revised_items = verdict.get("items") or []
         if isinstance(revised_items, list) and len(revised_items) >= 2:
@@ -1107,12 +1241,12 @@ def _normalize_listicle(data: dict[str, Any], topic: str, *, strict: bool = Fals
 
         cap_raw = re.sub(r"\s+", " ", str(raw.get("caption_text") or default_cap)).strip()
         tts_raw = re.sub(r"\s+", " ", str(raw.get("tts_text") or cap_raw)).strip()
-        caption_text = _check_complete_sentence(cap_raw, f"item[{idx}].caption_text")
-        tts_text = _check_complete_sentence(tts_raw, f"item[{idx}].tts_text")
+        caption_text = _check_complete_sentence(cap_raw, f"item[{idx}].caption_text", auto_period=True)
+        tts_text = _check_complete_sentence(tts_raw, f"item[{idx}].tts_text", auto_period=True)
 
-        item_wc = _count_words(tts_text)
-        if strict and (item_wc < 5 or item_wc > 24):
-            raise ValueError(f"item[{idx}] spoken word count {item_wc} out of safe range (target 10-14): {tts_text!r}")
+        item_wc = _count_words(caption_text)
+        if strict and (item_wc < 4 or item_wc > 28):
+            raise ValueError(f"item[{idx}] info word count {item_wc} out of safe range (target 7-13): {caption_text!r}")
 
         visual_query = re.sub(r"\s+", " ", str(raw.get("visual_query") or raw.get("visual_cue") or label)).strip()[:95]
         subject_type = _normalize_subject_type(raw.get("subject_type"))
@@ -1202,13 +1336,11 @@ def _normalize_listicle(data: dict[str, Any], topic: str, *, strict: bool = Fals
         cta_cap_raw = str(data.get("ending_takeaway") or cta_q_raw)
         cta_tts_raw = cta_cap_raw
 
-    cta_q = _check_complete_sentence(cta_q_raw, "cta.comment_question")
-    cta_cap = _check_complete_sentence(cta_cap_raw, "cta.caption_text")
-    cta_tts = _check_complete_sentence(cta_tts_raw, "cta.tts_text")
+    cta_q = _check_complete_sentence(cta_q_raw, "cta.comment_question", auto_period=True)
+    cta_cap = _check_complete_sentence(cta_cap_raw, "cta.caption_text", auto_period=True)
+    cta_tts = _check_complete_sentence(cta_tts_raw, "cta.tts_text", auto_period=True)
 
     total_spoken_words = _count_words(hook_tts) + sum(_count_words(it["tts_text"]) for it in items_out) + _count_words(cta_tts)
-    if strict and (total_spoken_words < 35 or total_spoken_words > 175):
-        raise ValueError(f"total spoken word count {total_spoken_words} outside safe Short range (target 85-125).")
 
     intro_raw = str(title).upper()
     words = intro_raw.split()
@@ -2339,6 +2471,7 @@ def upload_to_youtube(
     token_json_str: str,
     notify_subscribers: bool = False,
     publish_at_utc: str = "",
+    thumbnail_path: Path | None = None,
 ) -> dict[str, Any]:
     from google.auth.transport.requests import Request as GoogleRequest
     from google.oauth2.credentials import Credentials
@@ -2379,13 +2512,38 @@ def upload_to_youtube(
     resp = None
     while resp is None:
         _, resp = req.next_chunk()
+    video_id = resp.get("id")
     result: dict[str, Any] = {
-        "id": resp.get("id"),
-        "url": f"https://youtu.be/{resp.get('id')}",
+        "id": video_id,
+        "url": f"https://youtu.be/{video_id}",
         "privacyStatus": "private",
     }
     if publish_at_utc:
         result["publishAt"] = publish_at_utc
+
+    if video_id and thumbnail_path and thumbnail_path.is_file():
+        size_bytes = thumbnail_path.stat().st_size
+        if size_bytes > 2 * 1024 * 1024:
+            result["thumbnail"] = f"skipped_over_2mb ({size_bytes / (1024 * 1024):.2f} MB)"
+            log(f"::warning::Skipped YouTube thumbnail upload because '{thumbnail_path.name}' exceeds 2 MB (image kept untouched).")
+        else:
+            mime_map = {
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".png": "image/png",
+                ".webp": "image/webp",
+            }
+            thumb_mime = mime_map.get(thumbnail_path.suffix.lower(), "image/jpeg")
+            try:
+                youtube.thumbnails().set(
+                    videoId=video_id,
+                    media_body=MediaFileUpload(str(thumbnail_path), mimetype=thumb_mime, resumable=False),
+                ).execute()
+                result["thumbnail"] = f"uploaded_raw:{thumbnail_path.name}"
+                log(f"  [thumbnail] attached raw unedited thumbnail '{thumbnail_path.name}' to YouTube video {video_id}")
+            except Exception as exc:
+                result["thumbnail"] = f"failed:{str(exc)[:120]}"
+                log(f"::warning::Could not set custom YouTube thumbnail '{thumbnail_path.name}': {exc}")
     return result
 
 
@@ -2737,22 +2895,26 @@ def run_visual_short_pipeline(
         ]
         description = "\n".join(lines).strip()
         publish_at_utc = _compute_publish_at_utc(publish_at_hour_wat, publish_delay_minutes)
+        thumb_pick = _pick_next_unused_thumbnail(history, out_dir)
+        thumb_path = thumb_pick["output_path"]
         publish_label = _format_publish_label(publish_at_utc)
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {listicle['video_title']}\n"
             f"VOICE: none (music + black name cards + clean visuals)\n"
             f"BGM: {bgm_path.name if bgm_path else 'synth'}\n"
+            f"THUMBNAIL: {thumb_pick['message']}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
             f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
         )
 
-        # Persist history so the next run is guaranteed unique
+        # Persist history so the next run is guaranteed unique (including non-reused thumbnails!)
         if not test_offline:
             history["used_topics"].append(listicle["chosen_topic"])
             history["used_titles"].append(listicle["video_title"])
             history["used_items"].extend(i["name"] for i in items)
             history["used_urls"] = list(used_urls)
+            history["used_thumbnails"].extend(thumb_pick["record_keys"])
             history["last_bgm_id"] = bgm_id
             _save_history(history_path, history)
 
@@ -2766,6 +2928,8 @@ def run_visual_short_pipeline(
                 "video": str(final_mp4),
                 "voice": "none",
                 "bgm": bgm_path.name if bgm_path else "synth",
+                "thumbnail_status": thumb_pick["status"],
+                "thumbnails_remaining": thumb_pick["remaining_after"],
                 "clips_with_real_audio": len(audio_windows),
                 "duration_sec": round(cursor, 2),
                 "planned_publish_at": publish_at_utc,
@@ -2786,9 +2950,17 @@ def run_visual_short_pipeline(
             token,
             notify_subscribers=notify_subscribers,
             publish_at_utc=publish_at_utc,
+            thumbnail_path=thumb_path,
         )
         log(f"Uploaded cleanly: {upload}")
-        return {"status": "uploaded", "mode": "visual_listicle", "upload": upload, "sync": sync_check}
+        return {
+            "status": "uploaded",
+            "mode": "visual_listicle",
+            "upload": upload,
+            "thumbnail_status": thumb_pick["status"],
+            "thumbnails_remaining": thumb_pick["remaining_after"],
+            "sync": sync_check,
+        }
 
 
 def run_pipeline(
@@ -2997,7 +3169,8 @@ def run_pipeline(
         if not sync_check["ok"]:
             raise RuntimeError(f"Audio ended before video! Sync check failed: {sync_check}")
 
-        _create_thumbnail(out_dir / "thumbnail.png", script["thumbnail_idea"]["words"], final_mp4)
+        thumb_pick = _pick_next_unused_thumbnail(history, out_dir)
+        thumb_path = thumb_pick["output_path"]
 
         description = _build_description(script, chapter_times)
         publish_at_utc = _compute_publish_at_utc(publish_at_hour_wat, publish_delay_minutes)
@@ -3006,7 +3179,7 @@ def run_pipeline(
             f"TITLE: {script['video_title']}\n"
             f"VOICE: kokoro:{chosen_voice} (speed={chosen_speed:.2f})\n"
             f"BGM: {bgm_path.name if bgm_path else 'ambient'} ({LONGFORM_BGM_DB}dB ducked)\n"
-            f"THUMBNAIL IDEA: {script['thumbnail_idea']['visual']} | WORDS: {script['thumbnail_idea']['words']}\n"
+            f"THUMBNAIL: {thumb_pick['message']}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
             f"DESCRIPTION:\n{description}\n",
             encoding="utf-8",
@@ -3016,6 +3189,7 @@ def run_pipeline(
             history["used_topics"].append(script["chosen_topic"])
             history["used_titles"].append(script["video_title"])
             history["used_urls"] = list(used_urls)
+            history["used_thumbnails"].extend(thumb_pick["record_keys"])
             history["last_bgm_id"] = bgm_id
             _save_history(history_path, history)
 
@@ -3026,6 +3200,8 @@ def run_pipeline(
                 "topic": script["chosen_topic"],
                 "voice": f"kokoro:{chosen_voice}@{chosen_speed:.2f}",
                 "video": str(final_mp4),
+                "thumbnail_status": thumb_pick["status"],
+                "thumbnails_remaining": thumb_pick["remaining_after"],
                 "planned_publish_at": publish_at_utc,
                 "sync": sync_check,
             }
@@ -3044,9 +3220,16 @@ def run_pipeline(
             token,
             notify_subscribers=notify_subscribers,
             publish_at_utc=publish_at_utc,
+            thumbnail_path=thumb_path,
         )
         log(f"Uploaded cleanly: {upload}")
-        return {"status": "uploaded", "upload": upload, "sync": sync_check}
+        return {
+            "status": "uploaded",
+            "upload": upload,
+            "thumbnail_status": thumb_pick["status"],
+            "thumbnails_remaining": thumb_pick["remaining_after"],
+            "sync": sync_check,
+        }
 
 
 def main() -> None:
