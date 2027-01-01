@@ -990,8 +990,9 @@ def search_unsplash_images(
         alt = str(ph.get("alt_description") or "").strip()
         desc = str(ph.get("description") or "").strip()
         tags = " ".join(str(t.get("title") or "") for t in (ph.get("tags") or []) if isinstance(t, dict))
-        title = alt or desc or query
+        title = alt or desc
         likes = int(ph.get("likes") or 0)
+        thumb_url = _normalize_open_media_url(urls.get("small") or "")
         results.append(
             {
                 "source": "unsplash",
@@ -1001,13 +1002,14 @@ def search_unsplash_images(
                 "url": img_url,
                 "fallback_url": fallback_url if fallback_url != img_url else "",
                 "page_url": str((ph.get("links") or {}).get("html") or ""),
-                "thumbnail": _normalize_open_media_url(urls.get("small") or ""),
+                "thumbnail": thumb_url,
+                "thumbnail_url": thumb_url,
                 "width": width,
                 "height": height,
                 "likes": likes,
                 "views": likes * 25,
                 "is_vertical": bool(height > width) if (width and height) else False,
-                "raw_meta_text": f"{title} {desc} {tags}",
+                "raw_meta_text": f"{alt} {desc} {tags}".strip(),
             }
         )
     return results
@@ -1043,7 +1045,7 @@ def search_coverr_videos(
         if not mp4_url:
             continue
         fallback_url = _normalize_open_media_url(urls.get("mp4_download") or urls.get("mp4_preview") or "")
-        title = str(vid.get("title") or query).strip()
+        title = str(vid.get("title") or "").strip()
         desc = str(vid.get("description") or "").strip()
         raw_tags = vid.get("tags") or []
         tags = " ".join(str(t) for t in raw_tags if t) if isinstance(raw_tags, list) else str(raw_tags)
@@ -1051,6 +1053,8 @@ def search_coverr_videos(
         height = int(vid.get("max_height") or vid.get("height") or 0)
         views = int(vid.get("views") or 0)
         downloads = int(vid.get("downloads") or 0)
+        thumb_url = _normalize_open_media_url(vid.get("thumbnail") or vid.get("poster") or "")
+        dur = round(float(vid.get("duration") or 0.0), 2)
         results.append(
             {
                 "source": "coverr",
@@ -1060,15 +1064,17 @@ def search_coverr_videos(
                 "url": mp4_url,
                 "fallback_url": fallback_url if fallback_url != mp4_url else "",
                 "page_url": "",
-                "thumbnail": _normalize_open_media_url(vid.get("thumbnail") or vid.get("poster") or ""),
+                "thumbnail": thumb_url,
+                "thumbnail_url": thumb_url,
                 "width": width,
                 "height": height,
-                "duration": float(vid.get("duration") or 0.0),
+                "duration": dur,
+                "duration_sec": dur,
                 "views": views,
                 "downloads": downloads,
                 "likes": downloads * 3,
                 "is_vertical": bool(vid.get("is_vertical")) or (height > width if (width and height) else False),
-                "raw_meta_text": f"{title} {desc} {tags}",
+                "raw_meta_text": f"{title} {desc} {tags}".strip(),
             }
         )
     return results
@@ -1169,7 +1175,7 @@ def rank_visual_results_videos_first(
     space_mode: bool = False,
     prefer_vertical: bool = True,
 ) -> list[dict[str, Any]]:
-    """Compare ALL verified videos and images by visual beauty score (highest beauty first)."""
+    """Prefer verified VIDEOS first (ranked by beauty score), then verified IMAGES (ranked by beauty score)."""
     enriched = []
     for x in items:
         b_score = compute_visual_beauty_score(x, prefer_vertical=prefer_vertical)
@@ -1179,9 +1185,9 @@ def rank_visual_results_videos_first(
     return sorted(
         enriched,
         key=lambda x: (
+            0 if x.get("media_type") == "video" else 1,
             -float(x.get("beauty_score") or 0.0),
             -round(float(x.get("relevance_score") or 0.0), 2),
-            0 if x.get("media_type") == "video" else 1,
             -(int(x.get("width") or 0) * int(x.get("height") or 0)),
         ),
     )
@@ -1197,7 +1203,7 @@ def search_open_visual_media(
     space_mode: bool | None = None,
     prefer_vertical: bool = True,
 ) -> list[dict[str, Any]]:
-    """Fetch Unsplash, Coverr, Pexels, Pixabay, Wikimedia, Wikipedia & NASA in parallel and rank by beauty."""
+    """Search ALL configured video & image sources in parallel; rank videos first by beauty, then images by beauty."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     pixa_key = (pixabay_api_key or os.getenv("PIXABAY_API_KEY", "")).strip()
@@ -1206,31 +1212,31 @@ def search_open_visual_media(
     cov_key = (coverr_api_key or os.getenv("COVERR_API_KEY", "")).strip()
     use_space = is_space_topic(query) if space_mode is None else space_mode
 
-    tasks: list[Any] = [
-        lambda: search_wikimedia_media(query, "video", limit=limit_per_bucket),
-        lambda: search_wikipedia_lead_image(query, limit=3),
-        lambda: search_wikimedia_media(query, "image", limit=limit_per_bucket),
+    tasks: list[tuple[str, Any]] = [
+        ("wikimedia:video", lambda: search_wikimedia_media(query, "video", limit=limit_per_bucket)),
+        ("wikipedia:image", lambda: search_wikipedia_lead_image(query, limit=3)),
+        ("wikimedia:image", lambda: search_wikimedia_media(query, "image", limit=limit_per_bucket)),
     ]
     if unsp_key:
-        tasks.append(lambda: search_unsplash_images(query, unsp_key, limit=max(6, limit_per_bucket), prefer_vertical=prefer_vertical))
+        tasks.append(("unsplash:image", lambda: search_unsplash_images(query, unsp_key, limit=max(6, limit_per_bucket), prefer_vertical=prefer_vertical)))
     if cov_key:
-        tasks.append(lambda: search_coverr_videos(query, cov_key, limit=max(6, limit_per_bucket)))
+        tasks.append(("coverr:video", lambda: search_coverr_videos(query, cov_key, limit=max(6, limit_per_bucket))))
     if pixa_key:
-        tasks.append(lambda: search_pixabay_media(query, "video", pixa_key, limit=limit_per_bucket))
-        tasks.append(lambda: search_pixabay_media(query, "image", pixa_key, limit=limit_per_bucket))
+        tasks.append(("pixabay:video", lambda: search_pixabay_media(query, "video", pixa_key, limit=limit_per_bucket)))
+        tasks.append(("pixabay:image", lambda: search_pixabay_media(query, "image", pixa_key, limit=limit_per_bucket)))
     if pex_key:
-        tasks.append(lambda: search_pexels_media(query, "video", pex_key, limit=limit_per_bucket))
-        tasks.append(lambda: search_pexels_media(query, "image", pex_key, limit=limit_per_bucket))
+        tasks.append(("pexels:video", lambda: search_pexels_media(query, "video", pex_key, limit=limit_per_bucket)))
+        tasks.append(("pexels:image", lambda: search_pexels_media(query, "image", pex_key, limit=limit_per_bucket)))
     if use_space:
-        tasks.append(lambda: search_nasa_media(query, "video", limit=limit_per_bucket))
-        tasks.append(lambda: search_nasa_media(query, "image", limit=limit_per_bucket))
+        tasks.append(("nasa:video", lambda: search_nasa_media(query, "video", limit=limit_per_bucket)))
+        tasks.append(("nasa:image", lambda: search_nasa_media(query, "image", limit=limit_per_bucket)))
 
     collected: list[dict[str, Any]] = []
-    pool = ThreadPoolExecutor(max_workers=min(8, len(tasks)))
+    pool = ThreadPoolExecutor(max_workers=max(1, len(tasks)))
     try:
-        futs = [pool.submit(fn) for fn in tasks]
+        fut_to_name = {pool.submit(fn): name for name, fn in tasks}
         try:
-            for fut in as_completed(futs, timeout=18):
+            for fut in as_completed(fut_to_name, timeout=20):
                 try:
                     res = fut.result()
                     if res:
@@ -1356,15 +1362,16 @@ def fetch_best_visual_media(
     prefer_vertical: bool = True,
     max_budget_sec: float = 45.0,
 ) -> dict[str, Any] | None:
-    """Download the single MOST BEAUTIFUL exact-match video or image across ALL sources.
+    """Download the MOST BEAUTIFUL exact-match video FIRST across ALL sources; fall back to the most beautiful image ONLY if no video is available.
 
     Strategy:
-      1. Search ALL configured sources (Unsplash, Coverr, Pexels, Pixabay, Wikimedia, Wikipedia, NASA)
+      1. Search ALL configured sources (Coverr, Pexels, Pixabay, Wikimedia, Wikipedia, Unsplash, NASA)
          in parallel across the subject queries.
       2. STRICTLY filter EVERY candidate with `score_media_relevance` against its own metadata.
-      3. Compare ALL verified videos AND images side by side using `compute_visual_beauty_score`.
-      4. Download ONLY the highest-beauty winner and discard the rest (falling back cleanly to
-         the next highest-beauty verified candidate if a download fails).
+      3. Rank verified VIDEOS by `compute_visual_beauty_score` FIRST, and verified IMAGES by
+         `compute_visual_beauty_score` as fallback.
+      4. Download the highest-beauty verified VIDEO (discarding the rest); ONLY if no verified
+         video exists or downloads fail, switch to the highest-beauty verified IMAGE.
     """
     import time
 
@@ -1428,63 +1435,77 @@ def fetch_best_visual_media(
                 continue
             verified_all.append({**item, "relevance_score": score, "match_reason": reason})
 
-    # Compare ALL verified videos AND images together by visual beauty score!
+    # Compare ALL verified videos FIRST (by beauty score), then verified images (by beauty score) as fallback!
     ranked = rank_visual_results_videos_first(
         verified_all, space_mode=space_mode, prefer_vertical=prefer_vertical
     )
+    verified_videos = [c for c in ranked if c.get("media_type") == "video"]
+    verified_images = [c for c in ranked if c.get("media_type") != "video"]
     if ranked:
-        top_preview = ", ".join(
-            f"{c['source']}:{c['media_type']}({c.get('beauty_score', 0):.1f})"
-            for c in ranked[:4]
-        )
+        vid_preview = ", ".join(
+            f"{c['source']}({c.get('beauty_score', 0):.1f})" for c in verified_videos[:3]
+        ) or "none"
+        img_preview = ", ".join(
+            f"{c['source']}({c.get('beauty_score', 0):.1f})" for c in verified_images[:3]
+        ) or "none"
         print(
-            f"    [beauty-compare] '{subject}' compared {len(ranked)} verified candidate(s): {top_preview}",
+            f"    [beauty-compare] '{subject}' verified_vid={len(verified_videos)} [{vid_preview}] "
+            f"| verified_img={len(verified_images)} [{img_preview}]",
             flush=True,
         )
 
-    dl_attempts = 0
-    max_dl_attempts = 5
-    for item in ranked:
-        if dl_attempts >= max_dl_attempts or time.monotonic() >= total_deadline:
-            break
-        url = item["url"]
-        if url in used:
-            continue
-        candidate_urls = [url]
-        fb_url = str(item.get("fallback_url") or "")
-        if fb_url and fb_url not in candidate_urls and fb_url not in used:
-            candidate_urls.append(fb_url)
-        max_b = MAX_VIDEO_BYTES if item["media_type"] == "video" else MAX_IMAGE_BYTES
-        for try_url in candidate_urls:
-            if dl_attempts >= max_dl_attempts or time.monotonic() >= total_deadline:
+    # Try highest-beauty verified VIDEOS first (up to 4 attempts); only switch to IMAGES if no video works!
+    for bucket_name, bucket, max_bucket_attempts in (
+        ("video", verified_videos, 4),
+        ("image", verified_images, 4),
+    ):
+        if bucket_name == "image" and verified_videos and time.monotonic() < total_deadline:
+            print(
+                f"    [beauty-compare] '{subject}' no verified video downloaded; falling back to best verified image.",
+                flush=True,
+            )
+        dl_attempts = 0
+        for item in bucket:
+            if dl_attempts >= max_bucket_attempts or time.monotonic() >= total_deadline:
                 break
-            dl_attempts += 1
-            ext = Path(urlparse(try_url).path).suffix.lower()
-            if item["media_type"] == "video":
-                if ext not in (".mp4", ".webm", ".ogv", ".mov"):
-                    ext = ".mp4"
-            else:
-                if ext not in (".jpg", ".jpeg", ".png", ".webp"):
-                    ext = ".jpg"
-            digest = hashlib.sha1(try_url.encode()).hexdigest()[:12]
-            dest = out_dir / f"{item['source']}_{item['media_type']}_{digest}{ext}"
-            try:
-                _download_file(try_url, dest, max_bytes=max_b, deadline=total_deadline)
-                if item["media_type"] == "video" and not _is_valid_video_file(dest):
-                    dest.unlink(missing_ok=True)
-                    raise RuntimeError("Invalid or unreadable video stream")
-                used.add(url)
-                used.add(try_url)
-                return {
-                    **item,
-                    "url": try_url,
-                    "path": str(dest),
-                    "provider": item["source"],
-                    "compared_count": len(ranked),
-                    "rejected_off_topic": rejected_count,
-                }
-            except Exception as exc:
-                dl_errors.append(f"{item['source']}:{str(exc)[:60]}")
+            url = item["url"]
+            if url in used:
+                continue
+            candidate_urls = [url]
+            fb_url = str(item.get("fallback_url") or "")
+            if fb_url and fb_url not in candidate_urls and fb_url not in used:
+                candidate_urls.append(fb_url)
+            max_b = MAX_VIDEO_BYTES if item["media_type"] == "video" else MAX_IMAGE_BYTES
+            for try_url in candidate_urls:
+                if dl_attempts >= max_bucket_attempts or time.monotonic() >= total_deadline:
+                    break
+                dl_attempts += 1
+                ext = Path(urlparse(try_url).path).suffix.lower()
+                if item["media_type"] == "video":
+                    if ext not in (".mp4", ".webm", ".ogv", ".mov"):
+                        ext = ".mp4"
+                else:
+                    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                        ext = ".jpg"
+                digest = hashlib.sha1(try_url.encode()).hexdigest()[:12]
+                dest = out_dir / f"{item['source']}_{item['media_type']}_{digest}{ext}"
+                try:
+                    _download_file(try_url, dest, max_bytes=max_b, deadline=total_deadline)
+                    if item["media_type"] == "video" and not _is_valid_video_file(dest):
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError("Invalid or unreadable video stream")
+                    used.add(url)
+                    used.add(try_url)
+                    return {
+                        **item,
+                        "url": try_url,
+                        "path": str(dest),
+                        "provider": item["source"],
+                        "compared_count": len(ranked),
+                        "rejected_off_topic": rejected_count,
+                    }
+                except Exception as exc:
+                    dl_errors.append(f"{item['source']}:{str(exc)[:60]}")
 
     # Last precision retry: direct exact Wikipedia lead photograph for alternate canonical names
     if subject and time.monotonic() < total_deadline:
