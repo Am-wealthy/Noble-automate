@@ -1,6 +1,6 @@
-import { Film, FileText, Workflow, BookOpen, Smartphone, X } from 'lucide-react';
+import { Film, FileText, Workflow, BookOpen, Smartphone, Sparkles, X } from 'lucide-react';
 
-export type StudioTab = 'remote' | 'overview' | 'scripts' | 'pipeline' | 'architecture';
+export type StudioTab = 'remote' | 'editor' | 'overview' | 'scripts' | 'pipeline' | 'architecture';
 
 interface StudioSidebarProps {
   activeTab: StudioTab;
@@ -15,6 +15,7 @@ interface StudioSidebarProps {
 
 const NAV_ITEMS: Array<{ id: StudioTab; label: string; icon: typeof Film }> = [
   { id: 'remote', label: 'Remote Control', icon: Smartphone },
+  { id: 'editor', label: 'Image Editor', icon: Sparkles },
   { id: 'overview', label: 'Studio Overview', icon: Film },
   { id: 'scripts', label: 'Script & Storyboard', icon: FileText },
   { id: 'pipeline', label: 'Render & Cloud', icon: Workflow },
