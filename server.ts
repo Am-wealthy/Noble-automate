@@ -38,13 +38,6 @@ import {
   CloudflareFluxError,
   generateWithCloudflareFlux2Dev,
 } from './server/cloudflareFlux.ts';
-import {
-  PollinationsError,
-  editImageWithPollinations,
-  isPollinationsConfigured,
-  listSavedThumbnails,
-  saveEditedThumbnail,
-} from './server/pollinations.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -848,64 +841,6 @@ app.post('/api/images/generate', express.json({ limit: '8mb' }), async (req, res
     }
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to generate image via Cloudflare Workers AI.',
-    });
-  }
-});
-
-app.get('/api/pollinations/status', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  res.json({
-    configured: isPollinationsConfigured(),
-    thumbnailsCount: listSavedThumbnails().length,
-  });
-});
-
-app.get('/api/pollinations/thumbnails', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  res.json({
-    thumbnails: listSavedThumbnails(),
-  });
-});
-
-app.post('/api/pollinations/edit', express.json({ limit: '12mb' }), async (req, res) => {
-  try {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const result = await editImageWithPollinations({
-      prompt: typeof body.prompt === 'string' ? body.prompt : '',
-      model: typeof body.model === 'string' ? body.model : undefined,
-      thumbnailName: typeof body.thumbnailName === 'string' ? body.thumbnailName : undefined,
-      imageBase64: typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined,
-      seed: typeof body.seed === 'number' ? body.seed : undefined,
-      strictPreserve: typeof body.strictPreserve === 'boolean' ? body.strictPreserve : true,
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(result);
-  } catch (err) {
-    if (err instanceof PollinationsError) {
-      res.status(err.status).json({ error: err.message });
-      return;
-    }
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to edit image via Pollinations AI.',
-    });
-  }
-});
-
-app.post('/api/pollinations/save-thumbnail', express.json({ limit: '12mb' }), (req, res) => {
-  try {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
-    const label = typeof body.label === 'string' ? body.label : 'edited';
-    const thumbnail = saveEditedThumbnail(imageBase64, label);
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ thumbnail });
-  } catch (err) {
-    if (err instanceof PollinationsError) {
-      res.status(err.status).json({ error: err.message });
-      return;
-    }
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Could not save edited thumbnail.',
     });
   }
 });

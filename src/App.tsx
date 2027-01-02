@@ -13,11 +13,9 @@ import { PipelineCloudView } from './components/PipelineCloudView.tsx';
 import { ArchitectureView } from './components/ArchitectureView.tsx';
 import { GenerateScriptModal } from './components/GenerateScriptModal.tsx';
 import { RemoteControlView } from './components/RemoteControlView.tsx';
-import { ImageEditorView } from './components/ImageEditorView.tsx';
 
 const TAB_TITLES: Record<StudioTab, string> = {
   remote: 'Remote Control',
-  editor: 'Image Editor',
   overview: 'Studio Overview',
   scripts: 'Script & Storyboard',
   pipeline: 'Render & Cloud',
@@ -221,7 +219,7 @@ export default function App() {
             </div>
           </div>
 
-          {activeTab !== 'remote' && activeTab !== 'editor' && config && (
+          {activeTab !== 'remote' && config && (
             <button
               type="button"
               onClick={() => setGenerateModalOpen(true)}
@@ -236,8 +234,6 @@ export default function App() {
         <main className="flex-1 w-full max-w-[1200px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
           {activeTab === 'remote' ? (
             <RemoteControlView onStateSync={setRemoteSummary} />
-          ) : activeTab === 'editor' ? (
-            <ImageEditorView />
           ) : loading ? (
             <div className="space-y-6" aria-busy="true" aria-label="Loading studio data">
               <div className="h-8 w-64 rounded bg-slate-200 animate-pulse" />

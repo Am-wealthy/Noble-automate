@@ -16,6 +16,40 @@ on:
         required: false
         type: string
         default: ""
+      extra_tags:
+        description: "Optional comma-separated extra YouTube tags (e.g. world currency, rare banknotes)"
+        required: false
+        type: string
+        default: ""
+      language:
+        description: "Video & audio language code (e.g. en, es, fr, de, pt)"
+        required: false
+        type: string
+        default: "en"
+      playlist_name:
+        description: "Optional playlist name (leave blank to auto-group by niche)"
+        required: false
+        type: string
+        default: ""
+      category_id:
+        description: "YouTube category ID (auto picks the best category per topic)"
+        required: false
+        type: choice
+        options:
+          - auto
+          - "27"
+          - "19"
+          - "15"
+          - "22"
+          - "24"
+          - "28"
+          - "2"
+        default: auto
+      remake_top_topic:
+        description: "Iterate a fresh sequel from your top-performing topic"
+        required: false
+        type: boolean
+        default: false
       bgm_track:
         description: "Shorts background music track (auto, 1, 2, 3, or 4)"
         required: false
@@ -160,6 +194,11 @@ jobs:
           PYTHONUNBUFFERED: "1"
           VIDEO_FORMAT: ${{ inputs.format || 'short' }}
           TOPIC_OVERRIDE: ${{ inputs.topic_override || '' }}
+          EXTRA_TAGS: ${{ inputs.extra_tags || '' }}
+          VIDEO_LANGUAGE: ${{ inputs.language || 'en' }}
+          PLAYLIST_NAME: ${{ inputs.playlist_name || '' }}
+          CATEGORY_ID: ${{ inputs.category_id || 'auto' }}
+          REMAKE_TOP_TOPIC: ${{ inputs.remake_top_topic && 'true' || 'false' }}
           BGM_TRACK: ${{ inputs.bgm_track || 'auto' }}
           KOKORO_VOICE: ${{ inputs.kokoro_voice || 'am_michael' }}
           KOKORO_SPEED: ${{ inputs.kokoro_speed || '1.03' }}
@@ -183,7 +222,7 @@ jobs:
             exit 1
           fi
 
-          ARGS=(--format "$VIDEO_FORMAT" --bgm "$BGM_TRACK" --history output_history/history.json --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
+          ARGS=(--format "$VIDEO_FORMAT" --bgm "$BGM_TRACK" --language "$VIDEO_LANGUAGE" --category-id "$CATEGORY_ID" --history output_history/history.json --out output --notify-subscribers "$NOTIFY_SUBSCRIBERS")
 
           case "${SCHEDULE_CRON:-}" in
             "0 5 * * *")
@@ -207,6 +246,15 @@ jobs:
           if [ -n "$TOPIC_OVERRIDE" ]; then
             ARGS+=(--topic "$TOPIC_OVERRIDE")
           fi
+          if [ -n "$EXTRA_TAGS" ]; then
+            ARGS+=(--extra-tags "$EXTRA_TAGS")
+          fi
+          if [ -n "$PLAYLIST_NAME" ]; then
+            ARGS+=(--playlist "$PLAYLIST_NAME")
+          fi
+          if [ "$REMAKE_TOP_TOPIC" = "true" ]; then
+            ARGS+=(--remake-top-topic)
+          fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
           fi
@@ -217,13 +265,19 @@ jobs:
           ls -lh public/assets/aistudio/*.mp3 || true
           python pipelines/auto_youtube.py "${ARGS[@]}"
 
-      - name: Thumbnail queue status summary
+      - name: Thumbnail & YouTube growth checklist summary
         if: always()
         run: |
           if [ -f output/thumbnail_status.txt ]; then
             echo "### Thumbnail Queue" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             cat output/thumbnail_status.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f output/youtube_checklist.txt ]; then
+            echo "### YouTube Growth & Tags Pack" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat output/youtube_checklist.txt >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
 

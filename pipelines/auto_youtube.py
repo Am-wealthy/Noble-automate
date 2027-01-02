@@ -265,6 +265,7 @@ def _load_history(history_path: Path) -> dict[str, Any]:
                     "used_items": [str(x) for x in raw.get("used_items", []) if x],
                     "used_urls": [str(x) for x in raw.get("used_urls", []) if x],
                     "used_thumbnails": [str(x) for x in raw.get("used_thumbnails", []) if x],
+                    "top_topics": [str(x) for x in raw.get("top_topics", []) if x],
                     "last_bgm_id": str(raw.get("last_bgm_id", "")),
                 }
         except Exception:
@@ -275,6 +276,7 @@ def _load_history(history_path: Path) -> dict[str, Any]:
         "used_items": [],
         "used_urls": [],
         "used_thumbnails": [],
+        "top_topics": [],
         "last_bgm_id": "",
     }
 
@@ -290,6 +292,7 @@ def _save_history(history_path: Path, history: dict[str, Any]) -> None:
             "used_items": history.get("used_items", [])[-250:],
             "used_urls": history.get("used_urls", [])[-300:],
             "used_thumbnails": history.get("used_thumbnails", [])[-1000:],
+            "top_topics": history.get("top_topics", [])[-30:],
             "last_bgm_id": str(history.get("last_bgm_id", "")),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -634,14 +637,35 @@ def _generate_content_with_timeout(
     return box.get("resp")
 
 
-def _pick_unique_topic(video_format: str, history: dict[str, Any], api_key: str, test_offline: bool) -> str:
-    """Pick a completely fresh, interesting topic never used in prior runs."""
+def _pick_unique_topic(
+    video_format: str,
+    history: dict[str, Any],
+    api_key: str,
+    test_offline: bool,
+    remake_top: bool = False,
+) -> str:
+    """Pick a completely fresh, interesting topic never used in prior runs (optionally iterating on top performers)."""
     used_norm = {re.sub(r"[^a-z0-9]+", " ", t.lower()).strip() for t in history.get("used_topics", []) + history.get("used_titles", [])}
     starters = STARTER_TOPICS_SHORT if video_format == "short" else STARTER_TOPICS_LONG
     for st in starters:
         st_norm = re.sub(r"[^a-z0-9]+", " ", st.lower()).strip()
         if st_norm and st_norm not in used_norm:
             return st
+    if remake_top:
+        for top_t in history.get("top_topics", []):
+            base = re.sub(r"\s*#shorts\s*$", "", str(top_t or ""), flags=re.IGNORECASE).strip()
+            if not base:
+                continue
+            cand = (
+                f"{base} (Part 2)"
+                if video_format == "long"
+                else re.sub(r"^5\s+Most\s+", "5 More Most ", base, flags=re.IGNORECASE)
+            )
+            if cand.lower() == base.lower():
+                cand = f"{base} — Part 2"
+            cand_norm = re.sub(r"[^a-z0-9]+", " ", cand.lower()).strip()
+            if cand_norm and cand_norm not in used_norm:
+                return cand
     pool = DEFAULT_TOPICS_SHORT if video_format == "short" else DEFAULT_TOPICS_LONG
 
     # Try Gemini fresh topic invention first during real runs so videos stay endlessly diverse!
@@ -1582,10 +1606,12 @@ def _build_safe_zone_drawtext_filters(
                 f"if(lt(t,{st + fd:.3f}),(t-{st:.3f})/{fd:.3f},"
                 f"if(gt(t,{fade_out_st:.3f}),max(0,({safe_dur:.3f}-t)/0.25),1)))"
             )
+        # Subtle animated slide-in (glides up 18px over first 0.25s) while staying inside safe zone [450, 1185]
+        y_anim = f"min(1185,max(450,{safe_y}+round(18*max(0,1-max(0,t-{st:.3f})/0.25))))"
         filters.append(
             f"drawtext=fontfile='{font_esc}':textfile='{tf_esc}':expansion=none:"
             f"fontsize={fontsize}:fontcolor={fontcolor}:"
-            f"x=(w-text_w)/2:y={safe_y}:"
+            f"x=(w-text_w)/2:y='{y_anim}':"
             f"box=1:boxcolor=black@0.5:boxborderw=15:"
             f"alpha='{alpha_expr}'"
         )
@@ -2721,6 +2747,378 @@ def _format_publish_label(publish_at_utc: str) -> str:
     return f"{dt_wat.strftime('%Y-%m-%d %H:%M')} WAT ({publish_at_utc})"
 
 
+def _format_srt_time(seconds: float) -> str:
+    ms_total = max(0, int(round(float(seconds) * 1000)))
+    h, rem = divmod(ms_total, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _write_srt_file(out_srt: Path, cues: list[tuple[float, float, str]]) -> Path | None:
+    """Write a clean SubRip (.srt) transcript file matching on-screen cards or narration cues."""
+    clean_cues = [
+        (max(0.0, float(st)), max(float(st) + 0.25, float(en)), re.sub(r"\s+", " ", str(txt or "")).strip())
+        for st, en, txt in cues
+        if str(txt or "").strip()
+    ]
+    if not clean_cues:
+        return None
+    blocks: list[str] = []
+    for idx, (st, en, txt) in enumerate(clean_cues, start=1):
+        blocks.append(f"{idx}\n{_format_srt_time(st)} --> {_format_srt_time(en)}\n{txt}\n")
+    out_srt.parent.mkdir(parents=True, exist_ok=True)
+    out_srt.write_text("\n".join(blocks), encoding="utf-8")
+    return out_srt
+
+
+def _parse_extra_tags(raw: str | list[str] | None) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        pieces = [str(x) for x in raw]
+    else:
+        pieces = re.split(r"[,\n;]+", str(raw))
+    out: list[str] = []
+    for p in pieces:
+        cleaned = re.sub(r"\s+", " ", p.strip().lstrip("#")).strip()[:40]
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _build_youtube_tags(
+    topic: str,
+    title: str,
+    item_names: list[str] | None = None,
+    hashtags: list[str] | None = None,
+    extra_tags: list[str] | None = None,
+    is_short: bool = True,
+    max_total_chars: int = 490,
+    max_tags: int = 30,
+) -> list[str]:
+    """Build 20-30 rich, deduplicated YouTube SEO tags strictly within YouTube's 500-char limit."""
+    lower = f"{topic} {title}".lower()
+    raw_candidates: list[str] = []
+
+    # 1. User-supplied custom extra tags ALWAYS get top priority
+    raw_candidates.extend(_parse_extra_tags(extra_tags))
+
+    # 2. Exact topic & cleaned title phrases
+    clean_topic = re.sub(r"\s+", " ", re.sub(r"#\w+", "", str(topic or ""))).strip()
+    clean_title = re.sub(r"\s+", " ", re.sub(r"#\w+", "", str(title or ""))).strip()
+    if clean_topic:
+        raw_candidates.append(clean_topic)
+    if clean_title and clean_title.lower() != clean_topic.lower():
+        raw_candidates.append(clean_title)
+
+    # 3. Featured item names (great search intent!)
+    for name in (item_names or []):
+        nm = re.sub(r"\s+", " ", str(name or "")).strip()
+        if nm:
+            raw_candidates.append(nm)
+
+    # 4. Script hashtags (stripped of '#')
+    for h in (hashtags or []):
+        hc = str(h or "").lstrip("#").strip()
+        if hc:
+            raw_candidates.append(hc)
+
+    # 5. Category-specific high-intent search tags
+    if any(k in lower for k in ("currency", "currencies", "banknote", "money", "coin", "dollar", "franc", "yen", "euro", "peso", "rupee", "pound")):
+        raw_candidates += [
+            "most beautiful currencies", "beautiful banknotes", "world currency", "currency design",
+            "most beautiful money", "rare banknotes", "colorful money", "paper money", "banknote art",
+            "global currencies", "money around the world",
+        ]
+    elif any(k in lower for k in ("animal", "animals", "wildlife", "cat", "cats", "leopard", "tiger", "horse", "horses", "fish", "butterfly", "butterflies")):
+        raw_candidates += [
+            "most beautiful animals", "beautiful wildlife", "rare animals", "stunning animals",
+            "nature beauty", "wildlife photography", "amazing creatures", "animals of the world",
+        ]
+    elif any(k in lower for k in ("bird", "birds", "plumage", "parrot", "peacock", "eagle")):
+        raw_candidates += [
+            "most beautiful birds", "colorful birds", "exotic birds", "bird watching",
+            "rare birds", "nature photography", "stunning wildlife",
+        ]
+    elif any(k in lower for k in ("tribe", "tribes", "culture", "cultures", "traditional", "attire", "outfit", "outfits", "dress")):
+        raw_candidates += [
+            "most beautiful tribes", "world cultures", "traditional attire", "cultural heritage",
+            "indigenous cultures", "traditional fashion", "beautiful traditions",
+        ]
+    elif any(k in lower for k in ("flower", "flowers", "garden", "gardens", "plant", "plants", "bloom")):
+        raw_candidates += [
+            "most beautiful flowers", "rare flowers", "stunning gardens", "botanical beauty",
+            "nature blooms", "colorful flowers", "flower photography",
+        ]
+    elif any(k in lower for k in ("place", "places", "island", "beach", "waterfall", "lake", "village", "mountain", "forest", "castle", "palace", "cathedral", "mosque", "library")):
+        raw_candidates += [
+            "most beautiful places", "travel inspiration", "bucket list places", "stunning destinations",
+            "world wonders", "scenic beauty", "dream travel", "hidden gems",
+        ]
+    elif any(k in lower for k in ("gem", "gems", "gemstone", "crystal", "diamond", "ruby", "emerald")):
+        raw_candidates += [
+            "most beautiful gemstones", "rare crystals", "natural minerals", "precious stones",
+            "gemstone beauty", "sparkling gems",
+        ]
+    elif any(k in lower for k in ("car", "cars", "supercar", "hypercar", "luxury")):
+        raw_candidates += [
+            "most beautiful cars", "luxury supercars", "exotic cars", "dream cars", "car design",
+        ]
+
+    # 6. Core niche + format tags
+    raw_candidates += [
+        "most beautiful", "most beautiful in the world", "beautiful things", "top 5",
+        "visual countdown", "stunning visuals", "amazing world", "beauty of the world",
+    ]
+    if is_short:
+        raw_candidates += ["shorts", "youtube shorts", "viral shorts", "trending shorts", "short video"]
+    else:
+        raw_candidates += ["documentary", "full documentary", "educational", "world facts", "deep dive"]
+
+    # Deduplicate cleanly and stay strictly within YouTube's 500-char combined limit (counting commas)
+    final_tags: list[str] = []
+    seen: set[str] = set()
+    total_chars = 0
+    for cand in raw_candidates:
+        tag = re.sub(r"[<>\"#,]+", " ", str(cand or "")).strip()
+        tag = re.sub(r"\s+", " ", tag)[:60].strip()
+        if not tag or len(tag) < 2:
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+        added_len = len(tag) + (1 if final_tags else 0)
+        if total_chars + added_len > max_total_chars:
+            continue
+        seen.add(key)
+        final_tags.append(tag)
+        total_chars += added_len
+        if len(final_tags) >= max_tags:
+            break
+    return final_tags
+
+
+def _choose_youtube_category_id(topic: str, title: str = "", override: str = "auto") -> str:
+    ov = str(override or "auto").strip()
+    if ov and ov.lower() != "auto" and ov.isdigit():
+        return ov
+    lower = f"{topic} {title}".lower()
+    if any(k in lower for k in ("animal", "animals", "bird", "birds", "wildlife", "fish", "butterfly", "butterflies", "horse", "horses", "cat", "cats", "dog", "dogs", "leopard", "tiger")):
+        return "15"  # Pets & Animals
+    if any(k in lower for k in ("car", "cars", "supercar", "hypercar", "vehicle", "train", "plane", "jet", "ship")):
+        return "2"   # Autos & Vehicles
+    if any(k in lower for k in ("place", "places", "island", "beach", "waterfall", "lake", "mountain", "forest", "village", "country", "city", "travel", "castle", "palace", "wonder")):
+        return "19"  # Travel & Events
+    if any(k in lower for k in ("tribe", "tribes", "culture", "cultures", "people", "outfit", "attire", "dress", "fashion", "wedding", "tradition")):
+        return "22"  # People & Blogs
+    if any(k in lower for k in ("space", "nasa", "planet", "galaxy", "science", "tech", "engine", "gemstone", "crystal", "mineral")):
+        return "28"  # Science & Technology
+    if any(k in lower for k in ("funny", "comedy", "entertainment", "celebrity", "movie")):
+        return "24"  # Entertainment
+    return "27"      # Education (ideal for currencies, history, libraries, facts)
+
+
+def _resolve_playlist_name(topic: str, custom_playlist: str = "") -> str:
+    clean_custom = re.sub(r"\s+", " ", str(custom_playlist or "")).strip()
+    if clean_custom:
+        return clean_custom[:120]
+    lower = (topic or "").lower()
+    if any(k in lower for k in ("currency", "currencies", "banknote", "money", "coin")):
+        return "Most Beautiful Currencies"
+    if any(k in lower for k in ("animal", "animals", "wildlife", "horse", "cat", "fish", "butterfly")):
+        return "Most Beautiful Animals"
+    if any(k in lower for k in ("bird", "birds")):
+        return "Most Beautiful Birds"
+    if any(k in lower for k in ("tribe", "tribes", "culture", "cultures", "attire", "outfit")):
+        return "Most Beautiful Tribes & Cultures"
+    if any(k in lower for k in ("flower", "flowers", "garden", "gardens")):
+        return "Most Beautiful Flowers & Gardens"
+    if any(k in lower for k in ("castle", "palace", "library", "cathedral", "mosque", "architecture")):
+        return "Most Beautiful Architecture"
+    if any(k in lower for k in ("gem", "gemstone", "crystal")):
+        return "Most Beautiful Gemstones"
+    if any(k in lower for k in ("place", "places", "island", "beach", "waterfall", "lake", "village", "forest", "mountain")):
+        return "Most Beautiful Places"
+    return "Most Beautiful Things in the World"
+
+
+def _maybe_upload_captions(youtube: Any, video_id: str, srt_path: Path | None, language: str) -> str:
+    if not srt_path or not srt_path.is_file():
+        return "skipped_no_srt"
+    try:
+        from googleapiclient.http import MediaFileUpload
+
+        youtube.captions().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "videoId": video_id,
+                    "language": language,
+                    "name": f"Subtitles ({language})",
+                    "isDraft": False,
+                }
+            },
+            media_body=MediaFileUpload(str(srt_path), mimetype="application/x-subrip", resumable=False),
+        ).execute()
+        log(f"  [captions] uploaded {srt_path.name} ({language}) to video {video_id}")
+        return f"uploaded:{srt_path.name}"
+    except Exception as exc:
+        log(f"  [captions] skipped ({str(exc)[:100]}) — file saved at output/{srt_path.name}")
+        return f"saved_local:{srt_path.name}"
+
+
+def _maybe_post_comment(youtube: Any, video_id: str, comment_text: str) -> str:
+    clean = re.sub(r"\s+", " ", str(comment_text or "")).strip()
+    if not clean:
+        return "skipped_empty"
+    try:
+        youtube.commentThreads().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "videoId": video_id,
+                    "topLevelComment": {"snippet": {"textOriginal": clean[:900]}},
+                }
+            },
+        ).execute()
+        log(f"  [comment] posted engagement prompt on video {video_id} (pin it in YouTube Studio)")
+        return "posted_needs_studio_pin"
+    except Exception as exc:
+        log(f"  [comment] skipped API post ({str(exc)[:100]}) — saved at output/pinned_comment.txt")
+        return "saved_local:pinned_comment.txt"
+
+
+def _maybe_add_to_playlist(youtube: Any, video_id: str, playlist_name: str) -> str:
+    clean = re.sub(r"\s+", " ", str(playlist_name or "")).strip()
+    if not clean:
+        return "skipped_empty"
+    try:
+        pl_id = ""
+        pl_list = youtube.playlists().list(part="snippet", mine=True, maxResults=50).execute()
+        for item in pl_list.get("items") or []:
+            title = str((item.get("snippet") or {}).get("title") or "").strip()
+            if title.lower() == clean.lower():
+                pl_id = str(item.get("id") or "")
+                break
+        if not pl_id:
+            created = youtube.playlists().insert(
+                part="snippet,status",
+                body={
+                    "snippet": {"title": clean[:140], "description": f"Curated videos featuring {clean}."},
+                    "status": {"privacyStatus": "public"},
+                },
+            ).execute()
+            pl_id = str(created.get("id") or "")
+        if pl_id:
+            youtube.playlistItems().insert(
+                part="snippet",
+                body={
+                    "snippet": {
+                        "playlistId": pl_id,
+                        "resourceId": {"kind": "youtube#video", "videoId": video_id},
+                    }
+                },
+            ).execute()
+            log(f"  [playlist] added video {video_id} to playlist '{clean}' ({pl_id})")
+            return f"added:{clean}"
+        return "failed_no_playlist_id"
+    except Exception as exc:
+        log(f"  [playlist] skipped API grouping ({str(exc)[:100]}) — recommended playlist: '{clean}'")
+        return f"manual:{clean}"
+
+
+def _maybe_write_analytics_and_top_topics(youtube: Any, out_dir: Path, history: dict[str, Any]) -> None:
+    """When OAuth permits read access, inspect recent uploads to flag top performers for future remakes."""
+    try:
+        ch_resp = youtube.channels().list(part="contentDetails", mine=True).execute()
+        items = ch_resp.get("items") or []
+        uploads_pl = (((items[0].get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads") if items else "")
+        if not uploads_pl:
+            return
+        pl_resp = youtube.playlistItems().list(part="snippet", playlistId=uploads_pl, maxResults=15).execute()
+        vid_ids = [
+            str(((it.get("snippet") or {}).get("resourceId") or {}).get("videoId") or "")
+            for it in (pl_resp.get("items") or [])
+        ]
+        vid_ids = [v for v in vid_ids if v]
+        if not vid_ids:
+            return
+        st_resp = youtube.videos().list(part="snippet,statistics", id=",".join(vid_ids)).execute()
+        rows: list[dict[str, Any]] = []
+        for v in (st_resp.get("items") or []):
+            snip = v.get("snippet") or {}
+            stats = v.get("statistics") or {}
+            views = int(stats.get("viewCount") or 0)
+            likes = int(stats.get("likeCount") or 0)
+            comments = int(stats.get("commentCount") or 0)
+            score = views + likes * 12 + comments * 20
+            rows.append({
+                "id": v.get("id"),
+                "title": snip.get("title", ""),
+                "views": views,
+                "likes": likes,
+                "comments": comments,
+                "engagement_score": score,
+            })
+        rows.sort(key=lambda r: -r["engagement_score"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "analytics_report.json").write_text(
+            json.dumps({"checked_at": datetime.now(timezone.utc).isoformat(), "videos": rows}, indent=2),
+            encoding="utf-8",
+        )
+        top_titles = [r["title"] for r in rows[:5] if r["title"] and r["views"] > 0]
+        if top_titles:
+            existing = list(history.get("top_topics") or [])
+            for t in top_titles:
+                if t not in existing:
+                    existing.append(t)
+            history["top_topics"] = existing[-30:]
+            log(f"  [analytics] saved output/analytics_report.json ({len(rows)} videos; top='{top_titles[0][:50]}')")
+    except Exception:
+        # Token likely has upload-only scope; keep Studio CTR/retention reminder in youtube_checklist.txt.
+        pass
+
+
+def _write_growth_pack(
+    out_dir: Path,
+    *,
+    title: str,
+    tags: list[str],
+    category_id: str,
+    language: str,
+    playlist_name: str,
+    pinned_comment: str,
+    srt_path: Path | None,
+    thumb_message: str,
+    publish_label: str,
+    is_short: bool,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tags_csv = ", ".join(tags)
+    (out_dir / "tags.txt").write_text(tags_csv + "\n", encoding="utf-8")
+    (out_dir / "pinned_comment.txt").write_text((pinned_comment or "").strip() + "\n", encoding="utf-8")
+    lines = [
+        "YOUTUBE GROWTH & UPLOAD CHECKLIST",
+        f"Format: {'Short (9:16, no voiceover, seamless loop CTA)' if is_short else 'Long-form (16:9, chapters + narration)'}",
+        f"Title: {title}",
+        f"Scheduled Publish: {publish_label}",
+        f"Category ID: {category_id}",
+        f"Language: {language}",
+        f"Playlist: {playlist_name}",
+        f"Tags ({len(tags)}, {len(tags_csv)} chars): {tags_csv}",
+        f"Subtitles (.srt): {srt_path.name if srt_path and srt_path.is_file() else 'none'}",
+        f"Thumbnail: {thumb_message}",
+        f"Pinned Comment Prompt: {pinned_comment}",
+        "",
+        "Quick YouTube Studio checks after publish:",
+        "- Pin the posted comment (or paste output/pinned_comment.txt and pin it).",
+        "- Add End Screens & Info Cards (long-form) — YouTube Studio only.",
+        "- Review CTR & Audience Retention graphs after 24-48h; rerun with remake_top_topic=true to iterate winners.",
+    ]
+    (out_dir / "youtube_checklist.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def upload_to_youtube(
     video_path: Path,
     title: str,
@@ -2730,6 +3128,13 @@ def upload_to_youtube(
     notify_subscribers: bool = False,
     publish_at_utc: str = "",
     thumbnail_path: Path | None = None,
+    category_id: str = "27",
+    language: str = "en",
+    srt_path: Path | None = None,
+    pinned_comment: str = "",
+    playlist_name: str = "",
+    out_dir: Path | None = None,
+    history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from google.auth.transport.requests import Request as GoogleRequest
     from google.oauth2.credentials import Credentials
@@ -2739,11 +3144,43 @@ def upload_to_youtube(
     info = json.loads(token_json_str)
     if not isinstance(info, dict):
         raise RuntimeError("YOUTUBE_TOKEN_JSON must be a valid JSON object.")
-    creds = Credentials.from_authorized_user_info(info, scopes=["https://www.googleapis.com/auth/youtube.upload"])
+    # Preserve whatever scopes are already in YOUTUBE_TOKEN_JSON (fallback to youtube.upload).
+    raw_scopes = info.get("scopes") or info.get("scope")
+    if isinstance(raw_scopes, str):
+        scopes = [s.strip() for s in raw_scopes.split() if s.strip()]
+    elif isinstance(raw_scopes, list):
+        scopes = [str(s).strip() for s in raw_scopes if str(s).strip()]
+    else:
+        scopes = []
+    if not scopes:
+        scopes = ["https://www.googleapis.com/auth/youtube.upload"]
+    creds = Credentials.from_authorized_user_info(info, scopes=scopes)
     if not creds.valid and creds.refresh_token:
         creds.refresh(GoogleRequest())
 
     youtube = build("youtube", "v3", credentials=creds)
+    clean_lang = re.sub(r"[^a-zA-Z\-]", "", str(language or "en")).strip() or "en"
+    clean_cat = str(category_id or "27").strip()
+    if not clean_cat.isdigit():
+        clean_cat = "27"
+
+    # Build final sanitized tag list strictly under YouTube's 500-char limit (up to 30 tags).
+    clean_tags: list[str] = []
+    seen_t: set[str] = set()
+    used_chars = 0
+    for t in tags:
+        tc = re.sub(r"[<>\"#,]+", " ", str(t or "").lstrip("#")).strip()[:60]
+        if not tc or len(tc) < 2 or tc.lower() in seen_t:
+            continue
+        add_len = len(tc) + (1 if clean_tags else 0)
+        if used_chars + add_len > 490:
+            break
+        seen_t.add(tc.lower())
+        clean_tags.append(tc)
+        used_chars += add_len
+        if len(clean_tags) >= 30:
+            break
+
     status_body: dict[str, Any] = {
         "privacyStatus": "private",
         "selfDeclaredMadeForKids": False,
@@ -2755,8 +3192,10 @@ def upload_to_youtube(
         "snippet": {
             "title": title[:95],
             "description": description[:4900],
-            "tags": [t.lstrip("#") for t in tags[:10]],
-            "categoryId": "27",
+            "tags": clean_tags,
+            "categoryId": clean_cat,
+            "defaultLanguage": clean_lang,
+            "defaultAudioLanguage": clean_lang,
         },
         "status": status_body,
     }
@@ -2775,6 +3214,9 @@ def upload_to_youtube(
         "id": video_id,
         "url": f"https://youtu.be/{video_id}",
         "privacyStatus": "private",
+        "categoryId": clean_cat,
+        "language": clean_lang,
+        "tagsCount": len(clean_tags),
     }
     if publish_at_utc:
         result["publishAt"] = publish_at_utc
@@ -2852,6 +3294,14 @@ def upload_to_youtube(
                 log(
                     f"::warning::Could not set custom YouTube thumbnail '{thumbnail_path.name}': {last_exc}"
                 )
+
+    if video_id:
+        result["captions"] = _maybe_upload_captions(youtube, video_id, srt_path, clean_lang)
+        result["comment"] = _maybe_post_comment(youtube, video_id, pinned_comment)
+        result["playlist"] = _maybe_add_to_playlist(youtube, video_id, playlist_name)
+        if out_dir is not None and history is not None:
+            _maybe_write_analytics_and_top_topics(youtube, out_dir, history)
+
     return result
 
 
@@ -2868,6 +3318,11 @@ def run_visual_short_pipeline(
     publish_delay_minutes: int = 60,
     voice: str | None = None,
     speed: float | None = None,
+    extra_tags: str = "",
+    language: str = "en",
+    playlist_name: str = "",
+    category_id: str = "auto",
+    remake_top_topic: bool = False,
 ) -> dict[str, Any]:
     """Build a unique 30s Top-5 Short with studio-mastered Kokoro ONNX voiceover:
     - 0:00 - 0:02 Intro Hook (always first)
@@ -2915,7 +3370,7 @@ def run_visual_short_pipeline(
                 log(f"  [BUDGET] Hit {MAX_SHORT_WALL_SEC:.0f}s wall-clock budget — stopping topic retries cleanly.")
                 break
             attempt_topic = topic if (attempt == 1 and topic) else _pick_unique_topic(
-                "short", {**history, "used_topics": excluded_topics}, api_key, test_offline
+                "short", {**history, "used_topics": excluded_topics}, api_key, test_offline, remake_top=remake_top_topic
             )
             tried_topics.append(attempt_topic)
             excluded_topics.append(attempt_topic)
@@ -3083,6 +3538,7 @@ def run_visual_short_pipeline(
         segments: list[Path] = []
         sfx_events: list[tuple[float, Path]] = []
         audio_windows: list[tuple[float, float]] = []
+        srt_cues: list[tuple[float, float, str]] = []
         cursor = 0.0
 
         preserve_full = _is_currency_context(listicle["chosen_topic"])
@@ -3106,6 +3562,7 @@ def run_visual_short_pipeline(
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
         segments.append(intro_mp4)
+        srt_cues.append((cursor, cursor + intro_dur, listicle["video_title"]))
         intro_sfx = fetch_best_sfx("whoosh", sfx_dir, freesound_api_key=freesound_key)
         if intro_sfx.get("path"):
             sfx_events.append((0.05, Path(intro_sfx["path"])))
@@ -3155,6 +3612,8 @@ def run_visual_short_pipeline(
                 audio_windows.append((cursor, cursor + item_media_dur))
                 log(f"    -> keeping real video audio on #{item['rank']} '{item['label']}'")
             segments.append(media_mp4)
+            srt_cues.append((cursor - name_card_dur, cursor, f"#{item['rank']} {item['label']}"))
+            srt_cues.append((cursor, cursor + info_hide_sec, item["caption_text"]))
             log(
                 f"  [card] #{item['rank']} '{item['label']}': black-name={name_card_dur:.1f}s -> "
                 f"media={item_media_dur:.1f}s (info hides at {info_hide_sec:.1f}s, clean hold={item_media_dur - info_hide_sec:.1f}s)"
@@ -3175,6 +3634,7 @@ def run_visual_short_pipeline(
         outro_mp4 = work_dir / "card_99_outro.mp4"
         _render_black_title_card(outro_dt, outro_dur, outro_mp4, width, height)
         segments.append(outro_mp4)
+        srt_cues.append((cursor, cursor + outro_dur, f"Follow for more! {cta_line}"))
         cursor += outro_dur
 
         # Sanity assert: intro ALWAYS first, outro ALWAYS last, zero SFX at/after outro start
@@ -3226,9 +3686,41 @@ def run_visual_short_pipeline(
         thumb_pick = _pick_next_unused_thumbnail(history, out_dir)
         thumb_path = thumb_pick["output_path"]
         publish_label = _format_publish_label(publish_at_utc)
+        srt_path = _write_srt_file(out_dir / "subtitles.srt", srt_cues)
+        youtube_tags = _build_youtube_tags(
+            listicle["chosen_topic"],
+            listicle["video_title"],
+            item_names=[it["name"] for it in items],
+            hashtags=listicle["hashtags"],
+            extra_tags=_parse_extra_tags(extra_tags or os.getenv("EXTRA_TAGS", "")),
+            is_short=True,
+        )
+        chosen_cat = _choose_youtube_category_id(listicle["chosen_topic"], listicle["video_title"], category_id)
+        chosen_lang = (language or os.getenv("VIDEO_LANGUAGE", "en")).strip() or "en"
+        chosen_playlist = _resolve_playlist_name(listicle["chosen_topic"], playlist_name or os.getenv("PLAYLIST_NAME", ""))
+        pinned_comment = cta_line or listicle.get("comment_question") or "Which one was your favorite?"
+        _write_growth_pack(
+            out_dir,
+            title=listicle["video_title"],
+            tags=youtube_tags,
+            category_id=chosen_cat,
+            language=chosen_lang,
+            playlist_name=chosen_playlist,
+            pinned_comment=pinned_comment,
+            srt_path=srt_path,
+            thumb_message=thumb_pick["message"],
+            publish_label=publish_label,
+            is_short=True,
+        )
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {listicle['video_title']}\n"
             f"VOICE: none (music + black name cards + clean visuals)\n"
+            f"CATEGORY ID: {chosen_cat}\n"
+            f"LANGUAGE: {chosen_lang}\n"
+            f"PLAYLIST: {chosen_playlist}\n"
+            f"TAGS ({len(youtube_tags)}): {', '.join(youtube_tags)}\n"
+            f"PINNED COMMENT: {pinned_comment}\n"
+            f"SUBTITLES: {srt_path.name if srt_path else 'none'}\n"
             f"BGM: {bgm_path.name if bgm_path else 'synth'}\n"
             f"THUMBNAIL: {thumb_pick['message']}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
@@ -3255,6 +3747,13 @@ def run_visual_short_pipeline(
                 "title": listicle["video_title"],
                 "video": str(final_mp4),
                 "voice": "none",
+                "categoryId": chosen_cat,
+                "language": chosen_lang,
+                "playlist": chosen_playlist,
+                "tagsCount": len(youtube_tags),
+                "tags": youtube_tags,
+                "subtitles": str(srt_path) if srt_path else "",
+                "pinned_comment": pinned_comment,
                 "bgm": bgm_path.name if bgm_path else "synth",
                 "thumbnail_status": thumb_pick["status"],
                 "thumbnails_remaining": thumb_pick["remaining_after"],
@@ -3269,17 +3768,26 @@ def run_visual_short_pipeline(
             raise RuntimeError(
                 "YOUTUBE_TOKEN_JSON is missing in GitHub Secrets. Add it or run with skip_upload=true."
             )
-        log(f"Uploading '{listicle['video_title']}' to YouTube -> scheduled for {publish_label}...")
+        log(f"Uploading '{listicle['video_title']}' to YouTube ({len(youtube_tags)} tags, cat={chosen_cat}, lang={chosen_lang}) -> scheduled for {publish_label}...")
         upload = upload_to_youtube(
             final_mp4,
             listicle["video_title"],
             description,
-            listicle["hashtags"],
+            youtube_tags,
             token,
             notify_subscribers=notify_subscribers,
             publish_at_utc=publish_at_utc,
             thumbnail_path=thumb_path,
+            category_id=chosen_cat,
+            language=chosen_lang,
+            srt_path=srt_path,
+            pinned_comment=pinned_comment,
+            playlist_name=chosen_playlist,
+            out_dir=out_dir,
+            history=history,
         )
+        if not test_offline:
+            _save_history(history_path, history)
         log(f"Uploaded cleanly: {upload}")
         return {
             "status": "uploaded",
@@ -3305,6 +3813,11 @@ def run_pipeline(
     publish_delay_minutes: int = 60,
     voice: str | None = None,
     speed: float | None = None,
+    extra_tags: str = "",
+    language: str = "en",
+    playlist_name: str = "",
+    category_id: str = "auto",
+    remake_top_topic: bool = False,
 ) -> dict[str, Any]:
     if video_format == "short":
         return run_visual_short_pipeline(
@@ -3320,6 +3833,11 @@ def run_pipeline(
             publish_delay_minutes=publish_delay_minutes,
             voice=voice,
             speed=speed,
+            extra_tags=extra_tags,
+            language=language,
+            playlist_name=playlist_name,
+            category_id=category_id,
+            remake_top_topic=remake_top_topic,
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3330,7 +3848,7 @@ def run_pipeline(
     history = _load_history(history_path)
 
     if not topic:
-        topic = _pick_unique_topic("long", history, api_key, test_offline)
+        topic = _pick_unique_topic("long", history, api_key, test_offline, remake_top=remake_top_topic)
 
     bgm_path, bgm_id = _select_short_bgm(topic, bgm_arg, last_bgm_id=history.get("last_bgm_id", ""))
     log(
@@ -3373,6 +3891,7 @@ def run_pipeline(
         beat_audio_and_pauses: list[tuple[Path, int]] = []
         sfx_events: list[tuple[float, Path]] = []
         chapter_times: list[tuple[float, str]] = []
+        longform_srt_cues: list[tuple[float, float, str]] = []
         elapsed = 0.0
         scene_idx = 0
         total_beats = len(script["chapters"])
@@ -3471,7 +3990,11 @@ def run_pipeline(
                     work_dir=work_dir,
                 )
                 segments.append(seg_mp4)
-                elapsed += probe_stream_duration(seg_mp4, "v:0") or sc_dur
+                seg_dur_real = probe_stream_duration(seg_mp4, "v:0") or sc_dur
+                sc_text = str(sc.get("caption_text") or sc.get("narration") or "").strip()
+                if sc_text:
+                    longform_srt_cues.append((elapsed, elapsed + seg_dur_real, sc_text))
+                elapsed += seg_dur_real
 
         # Stitch full beats with controlled tight pauses (150-250ms / 300-400ms), then apply STUDIO VOCAL CHAIN
         raw_vo_wav = work_dir / "voice_stitched_raw.wav"
@@ -3508,9 +4031,41 @@ def run_pipeline(
         description = _build_description(script, chapter_times)
         publish_at_utc = _compute_publish_at_utc(publish_at_hour_wat, publish_delay_minutes)
         publish_label = _format_publish_label(publish_at_utc)
+        srt_path = _write_srt_file(out_dir / "subtitles.srt", longform_srt_cues)
+        youtube_tags = _build_youtube_tags(
+            script["chosen_topic"],
+            script["video_title"],
+            item_names=[ch["chapter_title"] for ch in script["chapters"]],
+            hashtags=script["hashtags"],
+            extra_tags=_parse_extra_tags(extra_tags or os.getenv("EXTRA_TAGS", "")),
+            is_short=False,
+        )
+        chosen_cat = _choose_youtube_category_id(script["chosen_topic"], script["video_title"], category_id)
+        chosen_lang = (language or os.getenv("VIDEO_LANGUAGE", "en")).strip() or "en"
+        chosen_playlist = _resolve_playlist_name(script["chosen_topic"], playlist_name or os.getenv("PLAYLIST_NAME", ""))
+        pinned_comment = script.get("comment_question") or "What stood out most to you in this video?"
+        _write_growth_pack(
+            out_dir,
+            title=script["video_title"],
+            tags=youtube_tags,
+            category_id=chosen_cat,
+            language=chosen_lang,
+            playlist_name=chosen_playlist,
+            pinned_comment=pinned_comment,
+            srt_path=srt_path,
+            thumb_message=thumb_pick["message"],
+            publish_label=publish_label,
+            is_short=False,
+        )
         (out_dir / "metadata.txt").write_text(
             f"TITLE: {script['video_title']}\n"
             f"VOICE: kokoro:{chosen_voice} (speed={chosen_speed:.2f})\n"
+            f"CATEGORY ID: {chosen_cat}\n"
+            f"LANGUAGE: {chosen_lang}\n"
+            f"PLAYLIST: {chosen_playlist}\n"
+            f"TAGS ({len(youtube_tags)}): {', '.join(youtube_tags)}\n"
+            f"PINNED COMMENT: {pinned_comment}\n"
+            f"SUBTITLES: {srt_path.name if srt_path else 'none'}\n"
             f"BGM: {bgm_path.name if bgm_path else 'ambient'} ({LONGFORM_BGM_DB}dB ducked)\n"
             f"THUMBNAIL: {thumb_pick['message']}\n"
             f"SCHEDULED PUBLISH: {publish_label}\n\n"
@@ -3533,6 +4088,13 @@ def run_pipeline(
                 "topic": script["chosen_topic"],
                 "voice": f"kokoro:{chosen_voice}@{chosen_speed:.2f}",
                 "video": str(final_mp4),
+                "categoryId": chosen_cat,
+                "language": chosen_lang,
+                "playlist": chosen_playlist,
+                "tagsCount": len(youtube_tags),
+                "tags": youtube_tags,
+                "subtitles": str(srt_path) if srt_path else "",
+                "pinned_comment": pinned_comment,
                 "thumbnail_status": thumb_pick["status"],
                 "thumbnails_remaining": thumb_pick["remaining_after"],
                 "planned_publish_at": publish_at_utc,
@@ -3544,17 +4106,26 @@ def run_pipeline(
             raise RuntimeError(
                 "YOUTUBE_TOKEN_JSON is missing in GitHub Secrets. Add it or run with skip_upload=true."
             )
-        log(f"Uploading '{script['video_title']}' to YouTube -> scheduled for {publish_label}...")
+        log(f"Uploading '{script['video_title']}' to YouTube ({len(youtube_tags)} tags, cat={chosen_cat}, lang={chosen_lang}) -> scheduled for {publish_label}...")
         upload = upload_to_youtube(
             final_mp4,
             script["video_title"],
             description,
-            script["hashtags"],
+            youtube_tags,
             token,
             notify_subscribers=notify_subscribers,
             publish_at_utc=publish_at_utc,
             thumbnail_path=thumb_path,
+            category_id=chosen_cat,
+            language=chosen_lang,
+            srt_path=srt_path,
+            pinned_comment=pinned_comment,
+            playlist_name=chosen_playlist,
+            out_dir=out_dir,
+            history=history,
         )
+        if not test_offline:
+            _save_history(history_path, history)
         log(f"Uploaded cleanly: {upload}")
         return {
             "status": "uploaded",
@@ -3570,6 +4141,11 @@ def main() -> None:
     parser.add_argument("--format", choices=("short", "long"), default="short")
     parser.add_argument("--topic", default="")
     parser.add_argument("--bgm", default="auto", help="Shorts background music: auto, 1, 2, 3, 4, or file path")
+    parser.add_argument("--extra-tags", default="", help="Comma-separated extra YouTube tags to include first")
+    parser.add_argument("--language", default="en", help="YouTube video & audio language code (e.g. en, es, fr)")
+    parser.add_argument("--playlist", default="", help="Optional YouTube playlist name (blank = auto by niche)")
+    parser.add_argument("--category-id", default="auto", help="YouTube categoryId override (auto picks by topic)")
+    parser.add_argument("--remake-top-topic", action="store_true", help="Iterate a fresh sequel from top_topics")
     parser.add_argument("--history", default=str(DEFAULT_HISTORY_PATH), help="JSON history file preventing duplicate videos")
     parser.add_argument("--out", default="output")
     parser.add_argument("--dry-run", action="store_true")
@@ -3607,6 +4183,11 @@ def main() -> None:
         publish_delay_minutes=args.publish_delay_minutes,
         voice=args.voice.strip() or None,
         speed=args.speed,
+        extra_tags=args.extra_tags.strip(),
+        language=args.language.strip() or "en",
+        playlist_name=args.playlist.strip(),
+        category_id=args.category_id.strip() or "auto",
+        remake_top_topic=bool(args.remake_top_topic),
     )
     print(json.dumps(result, indent=2))
 
