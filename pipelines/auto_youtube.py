@@ -174,6 +174,13 @@ DEFAULT_VISUAL_FORBIDDEN_TERMS = (
     "clipart",
     "vector",
     "anime",
+    "abstract background",
+    "solid background",
+    "red background",
+    "studio backdrop",
+    "wallpaper",
+    "gradient",
+    "flag",
 )
 DANGLING_END_WORDS = {
     "often", "of", "which", "and", "the", "a", "an", "in", "on", "at", "to", "for",
@@ -1652,6 +1659,232 @@ def _render_black_title_card(
     subprocess.run(cmd, check=True, timeout=60)
 
 
+def _probe_visual_dimensions(media_path: Path) -> tuple[int, int]:
+    """Return (width, height) of an image or video via ffprobe, or (0, 0) if unavailable."""
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0:s=x",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        raw = (res.stdout or "").strip().splitlines()
+        if res.returncode == 0 and raw and "x" in raw[0]:
+            w_s, h_s = raw[0].split("x", 1)
+            return int(w_s.strip()), int(h_s.strip())
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _is_currency_context(text: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", " ", (text or "").lower())
+    return bool(
+        re.search(
+            r"\b(currency|currencies|banknote|banknotes|money|coin|coins|dollar|franc|yen|euro|peso|rupee|pound|krone|rand|dirham|dinar|riyal|ruble|yuan|forint|ringgit|baht|won)\b",
+            norm,
+        )
+    )
+
+
+def _extract_qa_frame_jpeg(media_path: Path, is_video: bool, out_jpg: Path) -> Path | None:
+    """Extract a crisp representative JPEG frame (max 768px) from a video or image for QA inspection."""
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
+    if is_video:
+        dur = probe_stream_duration(media_path, "v:0")
+        seek_sec = max(0.2, min(dur * 0.4, max(0.2, dur - 0.3))) if dur > 0.6 else 0.0
+        if seek_sec > 0.0:
+            cmd.extend(["-ss", f"{seek_sec:.3f}"])
+    cmd.extend([
+        "-i", str(media_path),
+        "-frames:v", "1",
+        "-vf", "scale='min(768,iw)':-2",
+        "-q:v", "4",
+        str(out_jpg),
+    ])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 200:
+            return out_jpg
+    except Exception:
+        pass
+    return None
+
+
+def _check_frame_has_real_detail(frame_path: Path) -> tuple[bool, str]:
+    """Reject solid, blank, flat-color (e.g. plain red backdrop), or smooth-gradient filler frames."""
+    import math
+
+    side = 96
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", str(frame_path),
+                "-frames:v", "1",
+                "-vf", f"scale={side}:{side}",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        raw = res.stdout or b""
+    except Exception:
+        return True, "pixel_check_skipped"
+    expected = side * side * 3
+    if res.returncode != 0 or len(raw) < expected:
+        return False, "unreadable or corrupt visual frame"
+
+    pixels = side * side
+    sum_c = [0, 0, 0]
+    sum_sq = [0, 0, 0]
+    buckets: dict[int, int] = {}
+    for i in range(0, expected, 3):
+        r, g, b = raw[i], raw[i + 1], raw[i + 2]
+        sum_c[0] += r
+        sum_c[1] += g
+        sum_c[2] += b
+        sum_sq[0] += r * r
+        sum_sq[1] += g * g
+        sum_sq[2] += b * b
+        key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+        buckets[key] = buckets.get(key, 0) + 1
+
+    stds = []
+    for c in range(3):
+        mean = sum_c[c] / pixels
+        var = max(0.0, (sum_sq[c] / pixels) - (mean * mean))
+        stds.append(math.sqrt(var))
+    max_std = max(stds)
+
+    edge_sum = 0
+    edge_cnt = 0
+    row_bytes = side * 3
+    for y in range(side - 1):
+        base = y * row_bytes
+        for x in range(side - 1):
+            idx = base + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            rn, gn, bn = raw[idx + 3], raw[idx + 4], raw[idx + 5]
+            rd, gd, bd = raw[idx + row_bytes], raw[idx + row_bytes + 1], raw[idx + row_bytes + 2]
+            edge_sum += abs(r - rn) + abs(g - gn) + abs(b - bn) + abs(r - rd) + abs(g - gd) + abs(b - bd)
+            edge_cnt += 6
+    mean_edge = edge_sum / max(1, edge_cnt)
+
+    top_counts = sorted(buckets.values(), reverse=True)
+    top1_ratio = top_counts[0] / pixels if top_counts else 1.0
+    top2_ratio = sum(top_counts[:2]) / pixels if top_counts else 1.0
+
+    if max_std < 18.0 and mean_edge < 4.5:
+        return False, f"solid/blank background (std={max_std:.1f}, detail={mean_edge:.1f})"
+    if top1_ratio >= 0.85 and mean_edge < 7.0:
+        return False, f"dominant single-color background ({top1_ratio*100:.0f}%, detail={mean_edge:.1f})"
+    if top2_ratio >= 0.94 and mean_edge < 5.0:
+        return False, f"near-solid two-tone background ({top2_ratio*100:.0f}%, detail={mean_edge:.1f})"
+    if mean_edge < 2.2:
+        return False, f"flat/low-detail filler frame (detail={mean_edge:.1f})"
+    return True, f"detail_ok(std={max_std:.1f},edge={mean_edge:.1f})"
+
+
+def _verify_visual_with_gemini_vision(
+    frame_path: Path,
+    subject: str,
+    topic_context: str,
+    caption_hint: str,
+    client: Any,
+) -> tuple[bool, str]:
+    """Ask Gemini Vision whether the actual pixels clearly show `subject` (no red/blank/wrong background)."""
+    from google.genai import types
+
+    img_bytes = frame_path.read_bytes()
+    extra_currency = (
+        "\nThis is a CURRENCY video: the actual physical banknote or coin MUST be clearly visible in the frame. "
+        "A red/colored background, country flag, city building, landscape, or person without currency MUST return ok=false."
+        if _is_currency_context(f"{subject} {topic_context}")
+        else ""
+    )
+    prompt = (
+        f"You are a strict visual QA editor for a YouTube Short titled \"{topic_context}\".\n"
+        f"Does this image CLEARLY show the real-world subject \"{subject}\" ({caption_hint}) as the main visible subject?{extra_currency}\n"
+        "Return STRICTLY JSON: {\"ok\": true or false, \"reason\": \"5-10 word reason\"}.\n"
+        "Return ok=false if it is: a solid/plain/red/gradient/abstract background, a blank or blurry frame, "
+        "a wrong subject, a generic flag/map/chart/icon/logo, an empty scene without the subject, "
+        "a text-only slide, heavily watermarked stock, or a cartoon/sketch/costume."
+    )
+    contents = [
+        types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+        prompt,
+    ]
+    fast_cfg, plain_cfg = _build_fast_json_config(types, max_output_tokens=160)
+    models = _gemini_models()
+    for model_name in models[:2]:
+        for cfg in (fast_cfg, plain_cfg):
+            try:
+                resp = _generate_content_with_timeout(
+                    client,
+                    model_name,
+                    contents,
+                    cfg,
+                    timeout_sec=14.0,
+                    label="vision-qa",
+                )
+                verdict = _parse_json_object(resp.text or "")
+                if "ok" in verdict:
+                    ok = bool(verdict.get("ok"))
+                    reason = re.sub(r"\s+", " ", str(verdict.get("reason") or ("verified" if ok else "off-topic"))).strip()[:70]
+                    return ok, reason
+                break
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if cfg is not plain_cfg and ("thinking" in err_low or ("invalid_argument" in err_low and "400" in err_low)):
+                    continue
+                break
+    return True, "vision_qa_unavailable_fallback_pixel_ok"
+
+
+def _make_visual_verifier(
+    subject: str,
+    topic_context: str,
+    caption_hint: str,
+    api_key: str,
+) -> Any:
+    """Create a strict visual QA callback combining instant pixel checks + Gemini Vision verification."""
+    client: Any = None
+    if api_key:
+        try:
+            client = _make_genai_client(api_key, timeout_ms=20000)
+        except Exception:
+            client = None
+
+    def _verify(candidate: dict[str, Any]) -> tuple[bool, str]:
+        media_path = Path(str(candidate.get("path") or ""))
+        if not media_path.is_file():
+            return False, "missing downloaded file"
+        is_video = candidate.get("media_type") == "video"
+        with tempfile.TemporaryDirectory(prefix="yt_vqa_") as td:
+            frame_jpg = _extract_qa_frame_jpeg(media_path, is_video, Path(td) / "frame.jpg")
+            if frame_jpg is None:
+                return False, "could not extract readable visual frame"
+            px_ok, px_reason = _check_frame_has_real_detail(frame_jpg)
+            if not px_ok:
+                return False, px_reason
+            if client is not None:
+                v_ok, v_reason = _verify_visual_with_gemini_vision(
+                    frame_jpg, subject, topic_context, caption_hint, client
+                )
+                return v_ok, v_reason
+            return True, px_reason
+
+    return _verify
+
+
 def _render_listicle_visual_card(
     media: dict[str, Any],
     drawtext_filter: str,
@@ -1661,14 +1894,21 @@ def _render_listicle_visual_card(
     width: int,
     height: int,
     card_index: int,
+    preserve_full_frame: bool = False,
 ) -> bool:
     """Render one 1080x1920@30fps visual card keeping original HD visuals bright & crisp (zoompan for images).
+    Automatically frames wide landscape visuals (like banknotes!) fully on pure black instead of cropping off 70%.
     Returns True if the rendered card carries real source video audio."""
     safe_dur = max(1.0, round(duration_sec, 3))
     frames = max(30, int(round(safe_dur * FPS)))
     media_path = Path(media["path"])
     is_video = media.get("media_type") == "video"
     keep_source_audio = is_video and _has_audio_stream(media_path)
+
+    src_w, src_h = _probe_visual_dimensions(media_path)
+    src_ratio = (src_w / src_h) if (src_w > 0 and src_h > 0) else 0.0
+    wide_threshold = 1.15 if preserve_full_frame else 1.35
+    fit_inside_black = src_ratio > wide_threshold
 
     fade_out_st = max(0.2, safe_dur - 0.25)
     # No dark/blurred full-screen scrim! Crisp HD visuals + box=1:boxcolor=black@0.5:boxborderw=15 text boxes.
@@ -1682,9 +1922,18 @@ def _render_listicle_visual_card(
     if is_video:
         # Guard against corrupted/0-frame downloads causing -stream_loop -1 to spin forever
         inputs = ["-stream_loop", "-1", "-i", str(media_path)]
+        if fit_inside_black:
+            geom = (
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )
+        else:
+            geom = (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}"
+            )
         v_chain = (
-            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},fps={FPS},trim=0:{safe_dur:.3f},setpts=PTS-STARTPTS,"
+            f"[0:v]{geom},fps={FPS},trim=0:{safe_dur:.3f},setpts=PTS-STARTPTS,"
             f"{polish}[vout]"
         )
     else:
@@ -1695,9 +1944,18 @@ def _render_listicle_visual_card(
         else:
             z_expr = f"if(eq(on,1),1.12,max(1.0,zoom-{zoom_step:.6f}))"
         inputs = ["-loop", "1", "-i", str(media_path)]
+        if fit_inside_black:
+            geom = (
+                f"scale={up_w}:{up_h}:force_original_aspect_ratio=decrease,"
+                f"pad={up_w}:{up_h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )
+        else:
+            geom = (
+                f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
+                f"crop={up_w}:{up_h}"
+            )
         v_chain = (
-            f"[0:v]scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
-            f"crop={up_w}:{up_h},"
+            f"[0:v]{geom},"
             f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={FPS},"
             f"trim=0:{safe_dur:.3f},setpts=PTS-STARTPTS,{polish}[vout]"
         )
@@ -2534,8 +2792,36 @@ def upload_to_youtube(
                 ".webp": "image/webp",
             }
             thumb_mime = mime_map.get(thumbnail_path.suffix.lower(), "image/jpeg")
+            # Wait for YouTube video processing to succeed before calling thumbnails.set
+            # (calling thumbnails.set too early on Shorts can return 200 OK yet get ignored/overwritten!).
+            can_poll_status = True
+            proc_deadline = time.monotonic() + 75.0
+            polled_succeeded = False
+            while can_poll_status and time.monotonic() < proc_deadline:
+                try:
+                    info_resp = youtube.videos().list(part="processingDetails", id=video_id).execute()
+                    items_list = info_resp.get("items") or []
+                    proc_status = str(
+                        ((items_list[0].get("processingDetails") or {}).get("processingStatus") if items_list else "")
+                    ).lower()
+                    if proc_status in ("succeeded", "terminated", "failed"):
+                        log(f"  [thumbnail] YouTube processingStatus='{proc_status}' for video {video_id}")
+                        polled_succeeded = proc_status == "succeeded"
+                        break
+                    log(f"  [thumbnail] waiting for YouTube processing ({proc_status or 'pending'}) on {video_id}...")
+                    time.sleep(8)
+                except Exception as poll_exc:
+                    poll_http = getattr(getattr(poll_exc, "resp", None), "status", None)
+                    log(
+                        f"  [thumbnail] processing status check unavailable ({poll_http or type(poll_exc).__name__}); "
+                        "waiting 20s before uploading thumbnail..."
+                    )
+                    can_poll_status = False
+            if not polled_succeeded and not can_poll_status:
+                time.sleep(20)
+
             last_exc: Exception | None = None
-            for attempt, delay_sec in enumerate((0, 10, 20), start=1):
+            for attempt, delay_sec in enumerate((0, 15, 25), start=1):
                 if delay_sec:
                     log(
                         f"  [thumbnail] waiting {delay_sec}s before retry {attempt}/3 "
@@ -2543,14 +2829,15 @@ def upload_to_youtube(
                     )
                     time.sleep(delay_sec)
                 try:
-                    youtube.thumbnails().set(
+                    thumb_resp = youtube.thumbnails().set(
                         videoId=video_id,
                         media_body=MediaFileUpload(str(thumbnail_path), mimetype=thumb_mime, resumable=False),
                     ).execute()
+                    resp_items = (thumb_resp or {}).get("items") or []
                     result["thumbnail"] = f"uploaded_raw:{thumbnail_path.name}"
                     log(
                         f"  [thumbnail] attached raw unedited thumbnail '{thumbnail_path.name}' "
-                        f"to YouTube video {video_id}"
+                        f"to YouTube video {video_id} (accepted_keys={list(resp_items[0].keys()) if resp_items else []})"
                     )
                     last_exc = None
                     break
@@ -2682,6 +2969,12 @@ def run_visual_short_pipeline(
                             if current_item.get("canonical_name") and current_item["canonical_name"] != current_item["name"]
                             else []
                         )
+                        visual_verifier = _make_visual_verifier(
+                            subject=current_item["name"],
+                            topic_context=listicle["chosen_topic"],
+                            caption_hint=current_item.get("caption_text") or "",
+                            api_key=api_key,
+                        )
                         media = fetch_best_visual_media(
                             current_item["search_queries"],
                             media_dir,
@@ -2696,6 +2989,7 @@ def run_visual_short_pipeline(
                             forbidden_terms=current_item.get("forbidden_terms"),
                             topic_context=listicle["chosen_topic"],
                             prefer_vertical=True,
+                            verify_visual_fn=visual_verifier,
                         )
                     else:
                         media = _generate_fallback_backdrop(media_dir / f"offline_bg_{idx:02d}.png", width, height, idx)
@@ -2791,6 +3085,8 @@ def run_visual_short_pipeline(
         audio_windows: list[tuple[float, float]] = []
         cursor = 0.0
 
+        preserve_full = _is_currency_context(listicle["chosen_topic"])
+
         # 1. Opening Topic Card (shows topic clearly; never persistent behind items #5-#1)
         intro_dt = _build_safe_zone_drawtext_filters(
             text_dir,
@@ -2803,7 +3099,10 @@ def run_visual_short_pipeline(
             prefix="intro",
         )
         intro_mp4 = work_dir / "card_00_intro.mp4"
-        intro_has_audio = _render_listicle_visual_card(intro_bg, intro_dt, "intro", intro_dur, intro_mp4, width, height, 0)
+        intro_has_audio = _render_listicle_visual_card(
+            intro_bg, intro_dt, "intro", intro_dur, intro_mp4, width, height, 0,
+            preserve_full_frame=preserve_full,
+        )
         if intro_has_audio:
             audio_windows.append((cursor, cursor + intro_dur))
         segments.append(intro_mp4)
@@ -2848,7 +3147,10 @@ def run_visual_short_pipeline(
                 text_hide_at=info_hide_sec,
             )
             media_mp4 = work_dir / f"card_{idx:02d}_media.mp4"
-            has_a = _render_listicle_visual_card(media, info_dt, "item_info", item_media_dur, media_mp4, width, height, idx)
+            has_a = _render_listicle_visual_card(
+                media, info_dt, "item_info", item_media_dur, media_mp4, width, height, idx,
+                preserve_full_frame=preserve_full or _is_currency_context(item["name"]),
+            )
             if has_a:
                 audio_windows.append((cursor, cursor + item_media_dur))
                 log(f"    -> keeping real video audio on #{item['rank']} '{item['label']}'")

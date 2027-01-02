@@ -99,6 +99,25 @@ REJECT_VISUAL_TERMS = (
     "pronunciation", "spoken article", "listen to", "anthem", "press conference", "media briefing",
     "news briefing", "interview", "speech by", "lecture by", "webinar", "podcast", "panel discussion",
     "town hall", "committee hearing", "oral history", "symposium", "keynote", "audio only",
+    "abstract background", "solid background", "red background", "blue background", "green background",
+    "black background", "white background", "yellow background", "pink background", "purple background",
+    "orange background", "studio backdrop", "backdrop", "motion background", "loop background",
+    "blank background", "empty background", "bokeh background", "particles background", "green screen",
+    "chroma key", "wallpaper", "gradient", "national flag", "currency symbol", "dollar sign",
+    "euro sign", "pound sign", "neon sign", "silhouette", "3d render", "vector illustration",
+    "clipart", "cartoon", "watercolor", "sketch", "costume", "cosplay",
+)
+
+CURRENCY_TOPIC_TERMS = (
+    "currency", "currencies", "banknote", "banknotes", "money", "coin", "coins",
+    "dollar", "franc", "yen", "euro", "peso", "rupee", "pound", "krone", "rand",
+    "dirham", "dinar", "riyal", "ruble", "yuan", "forint", "ringgit", "baht", "won",
+)
+CURRENCY_META_TERMS = CURRENCY_TOPIC_TERMS + (
+    "note", "notes", "bill", "bills", "cash", "mint", "treasury", "legal tender",
+    "paper money", "polymer", "obverse", "reverse", "denomination", "numismatic",
+    "shilling", "naira", "kroner", "krona", "zloty", "real", "lira", "shekel",
+    "sol", "quetzal", "colon", "taka", "rupaye", "kip", "tugrik", "kwacha", "cedi",
 )
 
 # Precompiled word-boundary regexes so "icon" never rejects "iconic" and "graph" never rejects "photograph"/"geography"!
@@ -315,6 +334,24 @@ def score_media_relevance(
     is_exact_wiki_article = item.get("source") == "wikipedia" and any(
         raw_title_only == _normalize_text(c) for c in name_candidates if _normalize_text(c)
     )
+
+    # Category sanity gate for currency topics: reject country flags, red/abstract backdrops,
+    # buildings, or random scenic stock clips that lack actual currency/banknote/coin evidence!
+    subj_ctx_norm = _normalize_text(f"{subject} {topic_context}")
+    is_currency_topic = any(
+        re.search(rf"\b{re.escape(ct)}\b", subj_ctx_norm) for ct in CURRENCY_TOPIC_TERMS
+    )
+    if is_currency_topic and not is_exact_wiki_article:
+        has_money_evidence = any(
+            re.search(rf"\b{re.escape(mt)}\b", meta_norm) for mt in CURRENCY_META_TERMS
+        )
+        if not has_money_evidence:
+            return False, 0.0, "missing currency/banknote/coin evidence"
+        has_strong_physical = bool(
+            re.search(r"\b(banknote|banknotes|bill|bills|cash|coin|coins|paper money|polymer|obverse|reverse|numismatic|denomination)\b", meta_norm)
+        )
+        if not has_strong_physical and re.search(r"\b(abstract|background|backdrop|wallpaper|gradient|texture|pattern|flag|curtain|fabric|smoke)\b", meta_norm):
+            return False, 0.0, "rejected abstract/background/flag on currency topic"
 
     # Check explicit must_match_terms if Gemini provided distinguishing anchors.
     # (For an exact canonical Wikipedia article whose title already equals the subject, don't let an overly narrow extra word reject the real lead photo.)
@@ -1360,7 +1397,8 @@ def fetch_best_visual_media(
     forbidden_terms: list[str] | None = None,
     topic_context: str = "",
     prefer_vertical: bool = True,
-    max_budget_sec: float = 45.0,
+    max_budget_sec: float = 55.0,
+    verify_visual_fn: Any = None,
 ) -> dict[str, Any] | None:
     """Download the MOST BEAUTIFUL exact-match video FIRST across ALL sources; fall back to the most beautiful image ONLY if no video is available.
 
@@ -1454,14 +1492,14 @@ def fetch_best_visual_media(
             flush=True,
         )
 
-    # Try highest-beauty verified VIDEOS first (up to 4 attempts); only switch to IMAGES if no video works!
+    # Try highest-beauty verified VIDEOS first (up to 5 attempts); only switch to IMAGES if no video works!
     for bucket_name, bucket, max_bucket_attempts in (
-        ("video", verified_videos, 4),
-        ("image", verified_images, 4),
+        ("video", verified_videos, 5),
+        ("image", verified_images, 5),
     ):
         if bucket_name == "image" and verified_videos and time.monotonic() < total_deadline:
             print(
-                f"    [beauty-compare] '{subject}' no verified video downloaded; falling back to best verified image.",
+                f"    [beauty-compare] '{subject}' no verified video passed; falling back to best verified image.",
                 flush=True,
             )
         dl_attempts = 0
@@ -1494,9 +1532,7 @@ def fetch_best_visual_media(
                     if item["media_type"] == "video" and not _is_valid_video_file(dest):
                         dest.unlink(missing_ok=True)
                         raise RuntimeError("Invalid or unreadable video stream")
-                    used.add(url)
-                    used.add(try_url)
-                    return {
+                    candidate_info = {
                         **item,
                         "url": try_url,
                         "path": str(dest),
@@ -1504,6 +1540,24 @@ def fetch_best_visual_media(
                         "compared_count": len(ranked),
                         "rejected_off_topic": rejected_count,
                     }
+                    if verify_visual_fn is not None:
+                        v_ok, v_reason = verify_visual_fn(candidate_info)
+                        if not v_ok:
+                            dest.unlink(missing_ok=True)
+                            used.add(url)
+                            used.add(try_url)
+                            rejected_count += 1
+                            rkey = f"visual_verify:{str(v_reason or 'failed').split('(')[0].strip()[:40]}"
+                            reject_reasons[rkey] = reject_reasons.get(rkey, 0) + 1
+                            print(
+                                f"    [visual-verify] REJECTED {item['source']}:{item['media_type']} for '{subject}': {v_reason}",
+                                flush=True,
+                            )
+                            break
+                        candidate_info["visual_verify_reason"] = str(v_reason or "ok")
+                    used.add(url)
+                    used.add(try_url)
+                    return candidate_info
                 except Exception as exc:
                     dl_errors.append(f"{item['source']}:{str(exc)[:60]}")
 
@@ -1544,9 +1598,7 @@ def fetch_best_visual_media(
                     dest = out_dir / f"wikipedia_image_{digest}{ext}"
                     try:
                         _download_file(try_url, dest, max_bytes=MAX_IMAGE_BYTES, deadline=total_deadline)
-                        used.add(url)
-                        used.add(try_url)
-                        return {
+                        candidate_info = {
                             **item,
                             "url": try_url,
                             "path": str(dest),
@@ -1555,6 +1607,24 @@ def fetch_best_visual_media(
                             "match_reason": f"wiki lead retry: {reason}",
                             "rejected_off_topic": rejected_count,
                         }
+                        if verify_visual_fn is not None:
+                            v_ok, v_reason = verify_visual_fn(candidate_info)
+                            if not v_ok:
+                                dest.unlink(missing_ok=True)
+                                used.add(url)
+                                used.add(try_url)
+                                rejected_count += 1
+                                rkey = f"visual_verify:{str(v_reason or 'failed').split('(')[0].strip()[:40]}"
+                                reject_reasons[rkey] = reject_reasons.get(rkey, 0) + 1
+                                print(
+                                    f"    [visual-verify] REJECTED wikipedia:image for '{subject}': {v_reason}",
+                                    flush=True,
+                                )
+                                break
+                            candidate_info["visual_verify_reason"] = str(v_reason or "ok")
+                        used.add(url)
+                        used.add(try_url)
+                        return candidate_info
                     except Exception as exc:
                         dl_errors.append(f"wiki_retry:{str(exc)[:60]}")
 
